@@ -23,19 +23,19 @@ if (import.meta.env.DEV && import.meta.env.VITE_USE_DB_EMULATOR === '1') {
   connectDatabaseEmulator(db, '127.0.0.1', 9000);
 }
 
-// ── Room data shape (v2, 2026-12-05) ──────────────────────────────────────────
+// ── Room data shape (v3, 2026-12-06: online uses the pull controls; v2 = drop controls) ──────────────────────────────────────────
 // rooms/{5-digit code}/
-//   meta:   { v: 2, playerCount, status, endReason?, endBy?, createdAt }
+//   meta:   { v: 3, playerCount (always 2), status, endReason?, endBy?, createdAt }
 //   seats:  { p1: { cid, online }, p2: ..., }
 //   events: { <push key>: RoomEvent }   — appended, never overwritten
-// Old 4-digit rooms (v1) are never read or written by this version.
+// Older rooms (v1 4-digit, v2 drop controls) are never joined by this version, and v3 rooms refuse older pages.
 
 export type RoomStatus = 'waiting' | 'playing' | 'ended';
 /** gone = did not come back within 30 s / left = pressed quit / stall = turn never finished / desync = boards disagree */
 export type EndReason = 'gone' | 'left' | 'stall' | 'desync';
 
 export interface RoomMeta {
-  v: 2;
+  v: 3;
   playerCount: PlayerCount;
   status: RoomStatus;
   endReason?: EndReason;
@@ -46,7 +46,7 @@ export interface Seat { cid: string; online: boolean }
 export type Seats = Partial<Record<Player, Seat>>;
 
 export interface RoomEvent {
-  type: 'drop' | 'settle' | 'bomb' | 'start' | 'skip';
+  type: 'drop' | 'settle' | 'bomb' | 'start' | 'skip' | 'shot' | 'grab';
   player: Player;
   cid: string;          // the tab that sent it (own events are skipped on receipt)
   turn: number;         // move number; drop and settle of one move share it
@@ -55,7 +55,26 @@ export interface RoomEvent {
   row?: number;         // settle/bomb: row
   timeout?: boolean;    // settle: true if auto-dropped
   playerCount?: PlayerCount; // start event
+  shot?: ShotData;      // shot: what the thrower's physics decided
+  on?: boolean;         // grab: true = picked up the gummy/bomb, false = put it back without throwing
   ts?: object | number;
+}
+
+/**
+ * The result of one throw, decided by the thrower's physics (it uses random numbers, so the other
+ * screen never re-runs it). The receiver replays the picture and checks the board with the rules.
+ */
+export interface ShotData {
+  kind: 'gummy' | 'bomb';
+  ax: number;           // gummy: x it was let go at / bomb: aim point x (canvas units)
+  ay?: number;          // bomb: aim point y
+  tc: number;           // gummy: aimed column / bomb: target column
+  tr?: number;          // bomb: target row (-1 = above the jar)
+  c: number;            // gummy: column it landed in / bomb: column it went off in
+  r: number;            // gummy: row it landed in / bomb: row it went off in
+  core?: boolean;       // bomb: hit the gold band
+  lv?: 1 | 2 | 3 | 4;   // bomb: blast level
+  grid: string;         // the board after the throw, 100 chars ('.', '1', '2'), row 0 first
 }
 
 /** One id per page load. A reload is a new player (no rejoin), so memory is enough. */
@@ -82,7 +101,7 @@ export async function createRoom(playerCount: PlayerCount = 2): Promise<string> 
     const res = await runTransaction(ref(db, `rooms/${code}`), (cur) => {
       if (cur !== null) return;            // taken: abort, try another code
       return {
-        meta: { v: 2, playerCount, status: 'waiting', createdAt: Date.now() },
+        meta: { v: 3, playerCount, status: 'waiting', createdAt: Date.now() },
         seats: { p1: { cid: CID, online: true } },
       };
     }, { applyLocally: false });
@@ -103,7 +122,7 @@ export async function joinRoom(code: string): Promise<Player> {
     // compares and re-runs with the real room if there is one.
     if (cur === null) return null;
     const meta = cur.meta as RoomMeta | undefined;
-    if (!meta || meta.v !== 2) return;                      // not a v2 room
+    if (!meta || meta.v !== 3) return;                      // not a v3 room (older page or older room)
     if (meta.status === 'playing') { fail = MSG_PLAYING; return; }
     if (meta.status !== 'waiting') return;
     const seats: Seats = cur.seats ?? {};
@@ -128,11 +147,15 @@ export async function joinRoom(code: string): Promise<Player> {
 // ── Events ───────────────────────────────────────────────────────────────────
 
 function sendEvent(code: string, ev: Omit<RoomEvent, 'cid' | 'ts'>): Promise<void> {
-  // Firebase rejects undefined values: drop them
-  const clean = Object.fromEntries(Object.entries(ev).filter(([, v]) => v !== undefined));
+  // Firebase rejects undefined values, also inside the shot: drop them (JSON leaves them out)
+  const clean = JSON.parse(JSON.stringify(ev));
   return push(ref(db, `rooms/${code}/events`), { ...clean, cid: CID, ts: serverTimestamp() }).then(() => {});
 }
 
+export const emitShot = (code: string, player: Player, turn: number, shot: ShotData) =>
+  sendEvent(code, { type: 'shot', player, turn, shot });
+export const emitGrab = (code: string, player: Player, turn: number, on: boolean) =>
+  sendEvent(code, { type: 'grab', player, turn, on });
 export const emitDrop = (code: string, player: Player, turn: number, x: number) =>
   sendEvent(code, { type: 'drop', player, turn, x });
 export const emitSettle = (code: string, player: Player, turn: number, col: number, row: number, timeout = false) =>

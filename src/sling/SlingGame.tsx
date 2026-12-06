@@ -1,7 +1,7 @@
 // "Pull everything" play screen for two people on one device (DESIGN.md §4–5).
 import { useEffect, useRef, useState } from 'react';
 import { COLORS as THEME, FONTS } from '../theme';
-import { H, SlingEngine, W, type SlingUi } from './engine';
+import { H, ONLINE_TEXT, SlingEngine, W, type OnlineLink, type SlingUi } from './engine';
 import { starPath } from './draw';
 import MuteButton from './MuteButton';
 import { unlock } from './sound';
@@ -45,7 +45,25 @@ function BombBall({ size = 26 }: { size?: number }) {
   );
 }
 
-export default function SlingGame({ onMenu, cpu = false }: { onMenu: () => void; cpu?: boolean }) {
+/** Online play (2 players): the room, presence and network live in App; this screen throws and shows. */
+export interface SlingOnline extends OnlineLink {
+  banner: string | null;      // disconnect notice (shown in the bottom bar, the board never moves)
+  endMsg: string;             // the game ended without a winner (left / gone / no response / lost)
+  onEngine: (eng: SlingEngine | null) => void;
+}
+
+// Online wording (✍️ writer + 🧪 tester gate, 2026-12-06)
+const OT = {
+  theirTurn: (n: string) => `${n}の ばん だよ`,
+  theirGrab: (n: string) => `${n}が ねらってる！`,
+  quitWarn: 'もう1かい おすと やめるよ',
+  ended: 'おしまい',
+  winMine: 'やったね！ またあそぼう',
+  winTheirs: 'おしい！ つぎは かてるよ',
+  toMenu: 'メニューへ',
+};
+
+export default function SlingGame({ onMenu, cpu = false, online }: { onMenu: () => void; cpu?: boolean; online?: SlingOnline }) {
   const cvRef = useRef<HTMLCanvasElement>(null);
   const fxRef = useRef<HTMLCanvasElement>(null);
   const engRef = useRef<SlingEngine | null>(null);
@@ -55,13 +73,27 @@ export default function SlingGame({ onMenu, cpu = false }: { onMenu: () => void;
   const [boardW, setBoardW] = useState(() => boardWidth());
   const [vh, setVh] = useState(() => window.innerHeight);
 
+  // the callbacks change on every App render: the engine calls the latest ones through this ref
+  const onlineRef = useRef(online);
+  onlineRef.current = online;
+  const isOnline = !!online;
   useEffect(() => {
-    const eng = new SlingEngine(cvRef.current!, fxRef.current!, setUi, { cpu });
+    const link: OnlineLink | undefined = onlineRef.current && {
+      me: onlineRef.current.me,
+      onShot: (t, p, sh) => onlineRef.current?.onShot(t, p, sh),
+      onSkip: (t, p) => onlineRef.current?.onSkip(t, p),
+      onGrab: (t, p, on) => onlineRef.current?.onGrab(t, p, on),
+      onDesync: () => onlineRef.current?.onDesync(),
+    };
+    const eng = new SlingEngine(cvRef.current!, fxRef.current!, setUi, { cpu, online: link });
     engRef.current = eng;
+    onlineRef.current?.onEngine(eng);
     const dbg = window as unknown as { __sling?: SlingEngine };
     if (new URLSearchParams(location.search).has('debug')) dbg.__sling = eng;
-    return () => { eng.destroy(); engRef.current = null; delete dbg.__sling; };
-  }, [cpu]);
+    return () => { onlineRef.current?.onEngine(null); eng.destroy(); engRef.current = null; delete dbg.__sling; };
+  }, [cpu, isOnline]);
+  const endMsg = online?.endMsg ?? '';
+  useEffect(() => { if (endMsg) engRef.current?.freeze(); }, [endMsg]);
 
   // The board grows with the screen up to 560px (cells 24–56px, DESIGN.md §8); the band and bars scale with it
   useEffect(() => {
@@ -73,7 +105,7 @@ export default function SlingGame({ onMenu, cpu = false }: { onMenu: () => void;
   useEffect(() => { engRef.current?.setDisplayWidth(boardW); }, [boardW, cpu]);
 
   // the "もういっかい" button can't be hit for 1s, so a tap meant for the board doesn't restart instantly
-  const gameOver = !!ui?.gameOver;
+  const gameOver = !!ui?.gameOver || !!endMsg;   // online: an ending without a result also waits 1s before its button works
   useEffect(() => {
     if (!gameOver) return;
     const t = setTimeout(() => setAgainReady(true), 1000);
@@ -81,11 +113,15 @@ export default function SlingGame({ onMenu, cpu = false }: { onMenu: () => void;
   }, [gameOver]);
 
   const names: Record<SPlayer, string> = { p1: NAME.p1, p2: cpu ? 'CPU' : NAME.p2 };
+  const me = online?.me;
+  const ended = !!endMsg;   // online: ended without a result
+  const showResult = !!ui?.gameOver || ended;
   const width = boardW, k = boardW / W, sz = (px: number, min = 0) => Math.max(min, Math.round(px * k));
   const markP: SPlayer | null = ui ? (ui.isDraw ? null : ui.winner || ui.current) : null;
   const tone = markP ? TONE[markP].base : '#FFFFFF';
   // after a win the band says what happened; the winner's name is only on the result card (not twice)
-  const bandText = !ui ? '' : ui.isDraw ? 'ひきわけ！' : ui.winner ? (ui.endNote || '5つ そろった！') : `${names[ui.current]}の ばん`;
+  const bandText = !ui ? '' : ended && !ui.gameOver ? OT.ended : ui.isDraw ? 'ひきわけ！' : ui.winner ? (ui.endNote || '5つ そろった！')
+    : me && ui.current === me ? ONLINE_TEXT.myTurn : `${names[ui.current]}の ばん`;
   // The band and the jar never move: their top is fixed from the playing layout, and the result card just grows downward
   // (the space below is sized for the taller result card; on narrow boards its buttons wrap onto a second row)
   const bandH = Math.max(sz(54, 54), sz(40, 44) + 12), barH = sz(56, 56);
@@ -93,10 +129,13 @@ export default function SlingGame({ onMenu, cpu = false }: { onMenu: () => void;
   const topPad = Math.max(16, Math.floor((vh - (bandH + 10 + boardW * H / W + 10 + Math.max(barH, resultH))) / 2));
   const have = ui ? ui.bombs[ui.current] : 0;
   const holdingBomb = ui?.holding === 'bomb';
-  const btnDisabled = !ui || ui.gameOver || ui.busy || ui.cpuTurn || (!holdingBomb && have === 0);
-  const ready = !!ui && !ui.gameOver && !ui.cpuTurn && !holdingBomb && have > 0;
+  const btnDisabled = !ui || ui.gameOver || ui.busy || ui.cpuTurn || ui.remoteTurn || ended || (!holdingBomb && have === 0);
+  const ready = !!ui && !ui.gameOver && !ui.cpuTurn && !ui.remoteTurn && !holdingBomb && have > 0;
   const hint = !ui || ui.gameOver ? ''
+    : online?.banner ? online.banner
+    : online && askQuit ? OT.quitWarn
     : ui.cpuTurn ? 'CPUが かんがえ中…'
+    : ui.remoteTurn ? (ui.remoteGrab ? OT.theirGrab(names[ui.current]) : OT.theirTurn(names[ui.current]))
     : ui.busy ? ''
     : holdingBomb ? 'よこで ねらう・すこし ひくほど うえ。きんいろで はなすと つよい'
     : ui.bombUsed[ui.current] ? 'ばくだんは もう つかったよ（1しあい 1かい）'
@@ -128,7 +167,7 @@ export default function SlingGame({ onMenu, cpu = false }: { onMenu: () => void;
       <canvas ref={cvRef} style={{ display: 'block', width, height: 'auto', aspectRatio: `${W} / ${H}`, borderRadius: 14, touchAction: 'none', userSelect: 'none', WebkitUserSelect: 'none', WebkitTouchCallout: 'none' }} aria-label="びん と はっしゃだい。したの グミを ひっぱって なげる" role="img" />
 
       {/* Bottom bar while playing, result card once the game is decided (same place) */}
-      {ui && !ui.gameOver && (
+      {ui && !showResult && (
         <div style={{ width, height: barH, display: 'flex', alignItems: 'center', gap: 10 }}>
           <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center' }}>
             <button
@@ -153,11 +192,31 @@ export default function SlingGame({ onMenu, cpu = false }: { onMenu: () => void;
               ))}
             </div>
           </div>
-          <span style={{ flex: 1, minWidth: 0, fontSize: sz(14, 14), fontWeight: 800, color: SOFT, lineHeight: 1.4, lineBreak: 'strict', wordBreak: 'keep-all', overflowWrap: 'anywhere' }}>{hint}</span>
+          <span role={online?.banner ? 'status' : undefined} style={{
+            flex: 1, minWidth: 0, fontSize: sz(14, 14), fontWeight: 800, color: SOFT, lineHeight: 1.4, lineBreak: 'strict', wordBreak: 'keep-all', overflowWrap: 'anywhere',
+            ...(online?.banner ? { padding: '4px 8px', borderRadius: 10, background: 'rgba(255,59,92,0.16)', boxShadow: 'inset 0 0 0 1.5px rgba(255,59,92,0.5)', color: THEME.text } : {}),
+          }}>{hint}</span>
           <span style={{ fontSize: sz(13, 13), fontWeight: 800, color: SOFT, whiteSpace: 'nowrap' }}>あいて ×{ui.bombs[other(ui.current)]}</span>
         </div>
       )}
-      {ui?.gameOver && (
+      {ui && showResult && online && (
+        <div className="result-rise" style={{ width, display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 10, padding: '12px 14px', borderRadius: 16, background: 'rgba(255,255,255,0.08)', boxShadow: `inset 0 0 0 2px ${THEME.glass}` }}>
+          {!ended && ui.winner && <PlayerChip player={ui.winner} size={sz(28, 26)} />}
+          <div style={{ flex: '1 1 auto', minWidth: 0 }}>
+            {ended && !ui.gameOver
+              ? <div style={{ fontFamily: FONTS.heading, fontSize: sz(15, 14), lineHeight: 1.45, lineBreak: 'strict', wordBreak: 'keep-all', overflowWrap: 'anywhere' }}>{endMsg}</div>
+              : <>
+                  <div style={{ fontFamily: FONTS.heading, fontSize: sz(16, 15), whiteSpace: 'nowrap' }}>{ui.winner ? (ui.winner === me ? 'あなたの かち！' : `${names[ui.winner]}の かち！`) : 'ひきわけ！'}</div>
+                  {ui.winner && <div style={{ fontSize: sz(14, 13), color: SOFT, fontWeight: 800, marginTop: 2, whiteSpace: 'nowrap' }}>{ui.winner === me ? OT.winMine : OT.winTheirs}</div>}
+                </>}
+          </div>
+          <button id="menuBtn" disabled={!againReady} onClick={onMenu} style={{
+            marginLeft: 'auto', fontFamily: FONTS.heading, fontSize: sz(14, 14), border: 0, borderRadius: 14, minHeight: 44, padding: '0 16px', background: THEME.accent, color: THEME.bgTop,
+            boxShadow: 'inset 0 -3px 0 rgba(0,0,0,0.18)', opacity: againReady ? 1 : 0.4, cursor: againReady ? 'pointer' : 'default',
+          }}>{OT.toMenu}</button>
+        </div>
+      )}
+      {ui?.gameOver && !online && (
         <div className="result-rise" style={{ width, display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 10, padding: '12px 14px', borderRadius: 16, background: 'rgba(255,255,255,0.08)', boxShadow: `inset 0 0 0 2px ${THEME.glass}` }}>
           {ui.winner && <PlayerChip player={ui.winner} size={sz(28, 26)} />}
           <div style={{ flex: '1 1 auto', minWidth: 'max-content' }}>

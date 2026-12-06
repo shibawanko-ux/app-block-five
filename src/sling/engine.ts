@@ -10,6 +10,7 @@ import {
 import { TONE, bombShape, easeIn, easeOut, gummy, rr } from './draw';
 import { getCpuMove } from '../cpuPlayer';
 import { sound, stretchStop, unlock } from './sound';
+import type { ShotData } from '../firebase';
 
 const { Engine, Bodies, Body, Composite, Events } = Matter;
 
@@ -30,6 +31,28 @@ const ARM = 14;           // a gummy needs this much pull DOWN before it can be 
 const CHARGE_SEC = 0.9;   // power bar: empty → full
 const FUSE_MS = 500;
 const DEMO_KEY = 'slingDemoSeen';
+export const TURN_SEC = 30;   // online only: one throw per 30 s, then the turn passes
+
+// Online wording (✍️ writer + 🧪 tester gate, 2026-12-06)
+export const ONLINE_TEXT = {
+  youAre: (name: string) => `あなたは ${name} だよ`,
+  timeUpMine: (opp: string) => `じかんぎれ！ つぎは ${opp}の ばん`,
+  timeUpTheirs: 'じかんぎれ！ つぎは あなたの ばん',
+  touchTheirTurn: (name: string) => `まってね。${name}の ばん`,
+  myTurn: 'あなたの ばん',
+};
+
+/** Online play: the engine of each screen throws for `me` only and reports results; the other side's throws arrive as events. */
+export interface OnlineLink {
+  me: SPlayer;
+  onShot: (turn: number, player: SPlayer, shot: ShotData) => void;
+  onSkip: (turn: number, player: SPlayer) => void;
+  onGrab: (turn: number, player: SPlayer, on: boolean) => void;
+  onDesync: () => void;
+}
+export interface RemoteEv { type: 'shot' | 'skip' | 'grab'; player: SPlayer; turn: number; shot?: ShotData; on?: boolean }
+const remoteRank = (e: RemoteEv) => e.turn * 2 + (e.type === 'grab' ? 0 : 1);
+export const encodeGrid = (g: SGrid) => g.map(row => row.map(p => (p === 'p1' ? '1' : p === 'p2' ? '2' : '.')).join('')).join('');
 
 export type Holding = 'gummy' | 'bomb';
 type State = 'idle' | 'drawing' | 'flying' | 'falling' | 'rolling' | 'stuck' | 'exploding';
@@ -47,6 +70,7 @@ export interface SlingUi {
   current: SPlayer; winner: SPlayer | null; isDraw: boolean; endNote: string; holding: Holding;
   bombs: Record<SPlayer, number>; charge: Record<SPlayer, number>; bombUsed: Record<SPlayer, boolean>; wins: Record<SPlayer, number>;
   gameOver: boolean; busy: boolean; cpuTurn: boolean;
+  remoteTurn: boolean; remoteGrab: boolean;   // online: the other player's turn / they are holding the gummy now
 }
 
 // The CPU (always p2) shows the same pull as a person: grab, pull, hold, let go
@@ -101,13 +125,26 @@ export class SlingEngine {
   private seen: Record<Holding, boolean> = { gummy: false, bomb: false };
 
   private cpu: boolean;
+  private online: OnlineLink | null;
+  private frozen = false;          // online game ended (left / disconnected): nothing moves on, nothing is sent
+  turnNo = 0;                      // online: move number, same on both screens
+  private remoteQ: RemoteEv[] = [];
+  private replay: ShotData | null = null;   // the other player's throw being shown
+  private replayAt = 0;            // when it started (a replay that never finishes ends the game)
+  private lastStepAt = 0;
+  private remoteGrab = false; private remoteGrabAt = -Infinity;
+  private fallAnim: { x0: number; y0: number; x1: number; y1: number; t0: number; T: number } | null = null;
+  private slideAnim: { x0: number; y0: number; x1: number; y1: number; t0: number } | null = null;
+  private turnStart = 0;           // online: when the current turn's 30 s started
+  private result: Omit<ShotData, 'grid'> | null = null;
   private cpuPlan: CpuPlan | null = null;
   private cpuWaitFrom = 0;
   readonly names: Record<SPlayer, string>;
 
-  constructor(cv: HTMLCanvasElement, fx: HTMLCanvasElement, onUi: (ui: SlingUi) => void, opts: { cpu?: boolean } = {}) {
+  constructor(cv: HTMLCanvasElement, fx: HTMLCanvasElement, onUi: (ui: SlingUi) => void, opts: { cpu?: boolean; online?: OnlineLink } = {}) {
     this.cv = cv; this.fx = fx; this.onUi = onUi;
     this.cpu = !!opts.cpu;
+    this.online = opts.online ?? null;
     this.names = { p1: NAME.p1, p2: this.cpu ? 'CPU' : NAME.p2 };
     this.mainCtx = cv.getContext('2d')!; this.fxCtx = fx.getContext('2d')!; this.ctx = this.mainCtx;
     cv.width = W * this.rdpr; cv.height = H * this.rdpr;
@@ -133,7 +170,11 @@ export class SlingEngine {
     this.current = this.nextStarter; this.winner = null; this.isDraw = false; this.endNote = ''; this.gameOver = false;
     this.bombs = { p1: 0, p2: 0 }; this.charge = { p1: 0, p2: 0 }; this.bombUsed = { p1: false, p2: false }; this.holding = 'gummy'; this.winCells = null;
     this.flash = null; this.slip = null; this.bombGotFor = null; this.ripple = null; this.settleAnim = null; this.shards = [];
-    this.rollCore(); this.clearFlying(); this.rebuildStatics(); this.sync();
+    this.turnNo = 0; this.remoteQ = []; this.replay = null; this.remoteGrab = false; this.fallAnim = null; this.slideAnim = null; this.result = null;
+    this.turnStart = performance.now();
+    this.rollCore(); this.clearFlying(); this.rebuildStatics();
+    if (this.online) this.flashText(ONLINE_TEXT.youAre(this.names[this.online.me]));
+    this.sync();
   }
   // Called by the React layer with the board's on-screen width (CSS px)
   setDisplayWidth(cssW: number) {
@@ -142,9 +183,29 @@ export class SlingEngine {
     if (Math.abs(rdpr - this.rdpr) > 0.01) { this.rdpr = rdpr; this.cv.width = Math.round(W * rdpr); this.cv.height = Math.round(H * rdpr); }
   }
   isCpuTurn() { return this.cpu && this.current === 'p2' && !this.gameOver; }
+  /** Not this screen's throw: the CPU's, the online opponent's, or the online game has ended */
+  isOtherTurn() { return this.isCpuTurn() || (!!this.online && !this.gameOver && (this.frozen || this.current !== this.online.me)); }
+  private isRemoteTurn() { return !!this.online && !this.gameOver && !this.frozen && this.current !== this.online.me; }
+  /** Online game ended from outside (left / disconnected / board mismatch): stop throwing, sending and receiving */
+  freeze() {
+    this.frozen = true; this.remoteQ = []; this.remoteGrab = false;
+    stretchStop();
+    // stop the throw in flight too, so nothing lands (and no winner appears) after the end message
+    this.clearFlying(); this.fallAnim = null; this.slideAnim = null; this.replay = null; this.result = null;
+    this.sync();
+  }
+  /** Online: an event from the other player (kept in move order, applied when the board is still) */
+  enqueueRemote(ev: RemoteEv) {
+    if (!this.online || this.frozen || this.gameOver) return;
+    if (!Number.isInteger(ev.turn) || ev.turn < 0 || (ev.player !== 'p1' && ev.player !== 'p2')) return;   // not a move of this game
+    const q = this.remoteQ, r = remoteRank(ev);
+    let i = q.length;
+    while (i > 0 && remoteRank(q[i - 1]) > r) i--;
+    q.splice(i, 0, ev);
+  }
   resetWins() { this.wins = { p1: 0, p2: 0 }; this.newGame(); }
   toggleBomb() {
-    if (this.state !== 'idle' || this.gameOver || this.isCpuTurn()) return;
+    if (this.state !== 'idle' || this.gameOver || this.isOtherTurn()) return;
     if (this.holding === 'bomb') this.holding = 'gummy';
     else if (this.bombs[this.current] > 0) this.holding = 'bomb';
     this.sync();
@@ -155,6 +216,7 @@ export class SlingEngine {
     this.onUi({
       current: this.current, winner: this.winner, isDraw: this.isDraw, endNote: this.endNote, holding: this.holding,
       bombs: { ...this.bombs }, charge: { ...this.charge }, bombUsed: { ...this.bombUsed }, wins: { ...this.wins }, gameOver: this.gameOver, busy: this.state !== 'idle', cpuTurn: this.isCpuTurn(),
+      remoteTurn: this.isRemoteTurn(), remoteGrab: this.isRemoteTurn() && this.remoteGrab,
     });
   }
 
@@ -217,15 +279,15 @@ export class SlingEngine {
   }
   private attachInput() {
     const cv = this.cv, mine = (e: PointerEvent) => e.pointerId === this.pointerId;
-    const cancel = () => { stretchStop(); if (this.state === 'drawing' && !this.cpuPlan) { this.state = 'idle'; this.sync(); } };
+    const cancel = () => { stretchStop(); if (this.state === 'drawing' && !this.cpuPlan) { this.state = 'idle'; this.sendGrab(false); this.sync(); } };
     const on = <K extends keyof HTMLElementEventMap>(t: EventTarget, type: K | string, fn: (e: never) => void) => {
       t.addEventListener(type, fn as EventListener); this.cleanups.push(() => t.removeEventListener(type, fn as EventListener));
     };
     on(cv, 'pointerdown', (e: PointerEvent) => {
-      if (this.gameOver || e.button !== 0) return;   // the result card starts the next game
+      if (this.gameOver || this.frozen || e.button !== 0) return;   // the result card starts the next game / online game ended
       const p = this.local(e);
       unlock();   // browsers only allow sound after a touch
-      if (this.isCpuTurn()) { if (p.y >= PAD_Y - 10) { this.cpuNudgeAt = performance.now(); sound.buzz(); } return; }
+      if (this.isOtherTurn()) { if (p.y >= PAD_Y - 10) { this.cpuNudgeAt = performance.now(); sound.buzz(); } return; }
       if (this.state !== 'idle') return;
       if (p.y < PAD_Y - 10) { this.padHintAt = performance.now(); return; }   // tapped the jar: point at the launcher
       e.preventDefault();
@@ -233,6 +295,7 @@ export class SlingEngine {
       this.state = 'drawing'; this.pointer = p; this.grab = p; this.pointerId = e.pointerId; this.drawStart = performance.now();
       if (!this.seen[this.holding]) this.markSeen(this.holding);
       this.slip = null; this.flash = null;
+      this.sendGrab(true);
       this.sync();
     });
     on(cv, 'pointermove', (e: PointerEvent) => { if (this.state === 'drawing' && mine(e)) this.pointer = this.local(e); });
@@ -253,11 +316,11 @@ export class SlingEngine {
   private release() {
     const now = performance.now(), a = this.aimPoint(now);
     this.cpuPlan = null;
-    if (!this.isArmed()) { this.state = 'idle'; this.flashText('やめました'); this.sync(); return; }
+    if (!this.isArmed()) { this.state = 'idle'; this.flashText('やめました'); this.sendGrab(false); this.sync(); return; }
     const { dx, dy } = this.pullVec(), sx = HOME.x + dx * 0.55, sy = HOME.y + dy * 0.55;
     if (this.holding === 'gummy') {
       const col = this.colOf(a.x);
-      if (this.topEmpty(col) < 0) { this.state = 'idle'; this.flashText('そこは いっぱい'); this.sync(); return; }
+      if (this.topEmpty(col) < 0) { this.state = 'idle'; this.flashText('そこは いっぱい'); this.sendGrab(false); this.sync(); return; }
       this.shot = { kind: 'gummy', aimX: a.x, col, t0: now, player: this.current, sx, sy };
     } else {
       const pw = this.chargePower(now);
@@ -288,14 +351,19 @@ export class SlingEngine {
     const x = this.body!.position.x;
     Composite.remove(this.engine.world, this.body!); this.body = null;
     let col = this.colOf(x);
-    const aimRow = this.topEmpty(s.col);   // where it would have landed in the aimed column
     if (this.topEmpty(col) < 0) {
       for (let d = 1; d < COLS; d++) {
         if (col - d >= 0 && this.topEmpty(col - d) >= 0) { col -= d; break; }
         if (col + d < COLS && this.topEmpty(col + d) >= 0) { col += d; break; }
       }
     }
+    this.placeGummy(s, col);
+  }
+  // Puts the gummy in its final column (decided by the physics here, or sent by the other player) and ends the turn
+  private placeGummy(s: GummyShot, col: number) {
+    const aimRow = this.topEmpty(s.col);   // where it would have landed in the aimed column
     const row = this.topEmpty(col);
+    this.result = { kind: 'gummy', ax: Math.round(s.aimX * 100) / 100, tc: s.col, c: col, r: row };
     this.grid[row][col] = s.player;
     if (col !== s.col) {
       this.slip = { from: s.col, fromRow: aimRow, to: col, row, at: performance.now() };
@@ -371,6 +439,7 @@ export class SlingEngine {
   }
   private explode(s: BombShot) {
     const { c, r, level } = this.fuse!;
+    this.result = { kind: 'bomb', ax: s.target.c * CELL + CELL / 2, tc: s.target.c, tr: s.target.r, c, r, core: s.core, lv: level };
     const cells = blastCells(level, c, r).map(([rr, cc]) => ({ rr, cc, p: this.grid[rr][cc] }));
     const hitCount = cells.filter(x => x.p).length;
     this.explosion = { c, r, level, frame: 0, hitCount, cells };
@@ -398,6 +467,17 @@ export class SlingEngine {
   private endTurn() {
     const thrower = this.shot!.player;
     this.shot = null; this.state = 'idle';
+    if (this.online && !this.frozen) {
+      const grid = encodeGrid(this.grid);
+      if (this.replay) {
+        // the board worked out here from the sent result must be the one the thrower ended with
+        const sent = this.replay.grid; this.replay = null;
+        if (sent !== grid) { this.online.onDesync(); this.freeze(); return; }
+      } else if (thrower === this.online.me && this.result) {
+        this.online.onShot(this.turnNo, thrower, { ...this.result, grid });
+      }
+      this.turnNo++; this.result = null; this.remoteGrab = false; this.turnStart = performance.now();
+    }
     const res = judge(this.grid, thrower);
     if (res.winner) { this.winner = res.winner; this.winCells = res.cells; this.endNote = res.note; }
     else if (res.draw) this.isDraw = true;
@@ -412,6 +492,7 @@ export class SlingEngine {
 
   // ── CPU ────────────────────────────────────────────────────────────
   private cpuStep(now: number) {
+    if (this.replay) { this.planStep(now); return; }
     if (!this.isCpuTurn()) { this.cpuWaitFrom = 0; return; }
     if (this.state === 'idle' && !this.cpuPlan) {
       if (!this.cpuWaitFrom) { this.cpuWaitFrom = now; return; }
@@ -420,11 +501,125 @@ export class SlingEngine {
       this.planCpu(now);
       return;
     }
+    this.planStep(now);
+  }
+  // Moves the pretend finger of a planned pull (the CPU's, or the online opponent's throw being shown)
+  private planStep(now: number) {
     const p = this.cpuPlan;
     if (this.state !== 'drawing' || !p) return;
-    const k = easeOut(Math.min(1, (now - p.start) / (p.pullEnd - p.start)));
+    const k = p.pullEnd > p.start ? easeOut(Math.min(1, (now - p.start) / (p.pullEnd - p.start))) : 1;
     this.pointer = { x: this.grab.x + p.dx * k, y: this.grab.y + p.dy * k };
-    if (now >= p.releaseAt) this.release();
+    if (now >= p.releaseAt) { if (this.replay) this.releaseReplay(now); else this.release(); }
+  }
+
+  // ── Online ─────────────────────────────────────────────────────────
+  private sendGrab(on: boolean) {
+    const o = this.online;
+    if (o && !this.frozen && !this.gameOver && this.current === o.me) o.onGrab(this.turnNo, o.me, on);
+  }
+  private passTurn(note: string) {
+    if (this.state === 'drawing') { stretchStop(); this.state = 'idle'; }
+    this.cpuPlan = null;
+    this.turnNo++; this.current = other(this.current); this.holding = 'gummy'; this.remoteGrab = false;
+    this.turnStart = performance.now(); this.rollCore(); this.flashText(note); sound.pico(0.25);
+    this.sync();
+  }
+  /** Online: moves received but not shown yet (the screen may be in the background, so the sender is not stalled) */
+  pendingRemote() { return this.remoteQ.length + (this.replay ? 1 : 0); }
+  private onlineStep(now: number) {
+    const o = this.online;
+    if (!o || this.frozen || this.gameOver) return;
+    // a replay lasts about 2 s; one stuck for 10 s means something is broken: end instead of waiting forever
+    // (time the tab spent in the background, with no frames, does not count)
+    if (this.lastStepAt && now - this.lastStepAt > 200) this.replayAt += now - this.lastStepAt;
+    this.lastStepAt = now;
+    if (this.replay && now - this.replayAt > 10000) { o.onDesync(); this.freeze(); return; }
+    // own time: 30 s from when this turn started here (after the other player's throw finished showing)
+    if (this.current === o.me && (this.state === 'idle' || this.state === 'drawing') && now - this.turnStart >= TURN_SEC * 1000) {
+      o.onSkip(this.turnNo, o.me);
+      this.passTurn(ONLINE_TEXT.timeUpMine(this.names[other(o.me)]));
+      return;
+    }
+    // the other player's events, in move order, only while the board is still
+    while (this.remoteQ.length && this.state === 'idle' && !this.replay && !this.gameOver && !this.frozen) {
+      const ev = this.remoteQ[0];
+      if (ev.turn < this.turnNo) { this.remoteQ.shift(); continue; }   // already applied (sent twice)
+      if (ev.turn > this.turnNo) return;                               // an earlier move has not arrived yet
+      this.remoteQ.shift();
+      if (ev.player !== this.current || ev.player === o.me) { if (ev.type !== 'grab') { o.onDesync(); this.freeze(); } return; }
+      if (ev.type === 'grab') { this.remoteGrab = !!ev.on; this.remoteGrabAt = now; this.sync(); continue; }
+      if (ev.type === 'skip') { this.passTurn(ONLINE_TEXT.timeUpTheirs); continue; }
+      if (ev.type !== 'shot' || !ev.shot) { o.onDesync(); this.freeze(); return; }
+      this.startReplay(ev.shot, now);
+      return;
+    }
+  }
+  // The other player's throw: check it against the rules, then show the same pull as the CPU's and fly it
+  private startReplay(sh: ShotData, now: number) {
+    // every number must be a whole cell index on the board (a fraction would write outside the grid)
+    const cell = (v: unknown, lo: number, hi: number) => Number.isInteger(v) && (v as number) >= lo && (v as number) < hi;
+    const ok = typeof sh === 'object' && sh !== null && Number.isFinite(sh.ax) && cell(sh.tc, 0, COLS) && cell(sh.c, 0, COLS)
+      && typeof sh.grid === 'string' && /^[.12]{100}$/.test(sh.grid)
+      && (sh.kind === 'gummy'
+        ? cell(sh.r, 0, ROWS) && this.topEmpty(sh.c) === sh.r
+        : sh.kind === 'bomb' && this.bombs[this.current] > 0 && cell(sh.r, 0, ROWS) && cell(sh.tr, -1, ROWS) && [1, 2, 3, 4].includes(sh.lv as number));
+    if (!ok) { this.online!.onDesync(); this.freeze(); return; }
+    this.replay = sh; this.replayAt = now; this.remoteGrab = false;
+    this.holding = sh.kind;
+    let dx: number, dy: number;
+    if (sh.kind === 'gummy') { dx = (W / 2 - sh.ax) * SENS / CELL; dy = 30; }
+    else {
+      const tx = sh.tc * CELL + CELL / 2, ty = GY + (sh.tr ?? 0) * CELL + CELL / 2;
+      dx = (W / 2 - tx) * MAX_PULL / (W / 2);
+      dy = Math.max(0, Math.min(1, (GY + BOARD_H - 4 - ty) / (BOARD_H + 18))) * MAX_PULL * 0.5;
+    }
+    dx = Math.max(-MAX_PULL, Math.min(MAX_PULL, dx));
+    const pullMs = RM ? 0 : 350, holdMs = RM ? 0 : 150;
+    this.grab = { ...HOME }; this.pointer = { ...HOME }; this.pointerId = null;
+    this.drawStart = now; this.state = 'drawing'; this.slip = null; this.flash = null;
+    this.cpuPlan = { start: now, pullEnd: now + pullMs, releaseAt: now + pullMs + holdMs, dx, dy };
+    this.sync();
+  }
+  private releaseReplay(now: number) {
+    const sh = this.replay!; this.cpuPlan = null;
+    const { dx, dy } = this.pullVec(), sx = HOME.x + dx * 0.55, sy = HOME.y + dy * 0.55;
+    if (sh.kind === 'gummy') this.shot = { kind: 'gummy', aimX: sh.ax, col: sh.tc, t0: now, player: this.current, sx, sy };
+    else {
+      this.shot = { kind: 'bomb', target: { c: sh.tc, r: sh.tr ?? 0 }, power: 0.5, core: !!sh.core, t0: now, player: this.current, sx, sy };
+      this.bombs[this.current] = 0; this.bombUsed[this.current] = true;
+    }
+    sound.pop(Math.min(1, this.pullVec().len / MAX_PULL));
+    this.state = 'flying';
+    this.sync();
+  }
+  // After the flight: no physics here, the gummy falls straight to where it landed on the thrower's screen
+  private replayGummyArrive(s: GummyShot, now: number) {
+    const sh = this.replay!, x1 = sh.c * CELL + CELL / 2, y0 = GY - CELL * 0.5, y1 = GY + sh.r * CELL + CELL / 2;
+    this.fallAnim = { x0: s.aimX, y0, x1, y1, t0: now, T: RM ? 0 : 160 + (y1 - y0) * 0.9 };
+    this.state = 'falling';
+  }
+  private replayBombArrive(s: BombShot, now: number) {
+    const sh = this.replay!, x0 = s.target.c * CELL + CELL / 2, y0 = GY + Math.max(-1, s.target.r) * CELL + CELL / 2;
+    const x1 = sh.c * CELL + CELL / 2, y1 = GY + sh.r * CELL + CELL / 2;
+    this.slideAnim = { x0, y0, x1, y1, t0: now };
+    this.state = 'rolling';
+  }
+  private replayStep(now: number) {
+    const s = this.shot;
+    if (this.state === 'falling' && this.fallAnim && s?.kind === 'gummy') {
+      const a = this.fallAnim;
+      if (now - a.t0 >= a.T) { this.fallAnim = null; this.placeGummy(s, this.replay!.c); }
+    }
+    if (this.state === 'rolling' && this.slideAnim && s?.kind === 'bomb') {
+      const a = this.slideAnim, T = RM || (a.x0 === a.x1 && a.y0 === a.y1) ? 0 : 320;
+      if (now - a.t0 >= T) {
+        this.slideAnim = null;
+        const sh = this.replay!;
+        this.ripple = { x: a.x1, y: a.y1, at: now };
+        this.fuse = { c: sh.c, r: sh.r, at: now, level: sh.lv! };
+        this.state = 'stuck';
+      }
+    }
   }
   private planCpu(now: number) {
     const bomb = this.bombs.p2 > 0 ? this.bombTarget() : null;
@@ -477,6 +672,8 @@ export class SlingEngine {
       if (this.explosion && this.state === 'exploding') this.explosion.frame++;
     }
     this.cpuStep(now);
+    this.onlineStep(now);
+    this.replayStep(now);
     const s = this.shot;
     if (this.state === 'falling' && this.body && s?.kind === 'gummy') {
       const v = this.body.velocity;
@@ -548,24 +745,44 @@ export class SlingEngine {
     }
     // whose turn it is, right where the eyes and finger are (the band at the top is out of sight)
     if (!this.gameOver) {
-      const label = `${this.names[this.current]}の ばん`, t = TONE[this.current];
+      const label = this.online && this.current === this.online.me ? ONLINE_TEXT.myTurn : `${this.names[this.current]}の ばん`, t = TONE[this.current];
       ctx.font = this.f(11); const tw = ctx.measureText(label).width, ph = 22 * this.fs;
       ctx.fillStyle = t.base; rr(ctx, 6, PAD_Y + 41 - ph / 2, tw + 16, ph, ph / 2); ctx.fill();
       ctx.fillStyle = this.current === 'p1' ? '#0E3A4F' : '#4A1608'; ctx.textAlign = 'left'; ctx.fillText(label, 14, PAD_Y + 41 + 4 * this.fs);
+      if (this.online && !this.frozen) this.drawTimer(now, 6 + tw + 16 + 6 + 11 * this.fs, PAD_Y + 41);
     }
     const nudge = now - this.cpuNudgeAt < 1200;
     if (nudge) {
       const k = (now - this.cpuNudgeAt) / 1200; ctx.strokeStyle = `rgba(255,59,92,${0.8 * (1 - k)})`; ctx.lineWidth = 3;
       ctx.beginPath(); ctx.ellipse(HOME.x, HOME.y + 10, 80 + k * 20, 34 + k * 8, 0, 0, 7); ctx.stroke();
     }
-    if (!this.gameOver && (this.state === 'idle' || this.isCpuTurn())) {
+    if (!this.gameOver && (this.state === 'idle' || this.isOtherTurn())) {
       ctx.fillStyle = nudge ? COLORS.fuse : COLORS.accent; ctx.font = this.f(13); ctx.textAlign = 'center';
-      const msg = nudge ? 'いまは CPUの ばん だよ'
-        : this.isCpuTurn() ? ''
+      const msg = nudge ? (this.online ? ONLINE_TEXT.touchTheirTurn(this.names[this.current]) : 'いまは CPUの ばん だよ')
+        : this.isOtherTurn() ? ''
         : now - this.padHintAt < 1500 ? 'したの グミを ひっぱってね'
         : this.holding === 'bomb' ? 'ひっぱって、きんいろで はなす' : 'したに ひいて、よこで ねらって はなす';
       if (this.state === 'idle' || nudge) ctx.fillText(msg, W / 2, PAD_Y + 95, W - 12);
     }
+  }
+
+  /** Seconds left in the current turn (online). The other screen's clock starts a little later, so theirs is only a guide. */
+  timeLeft(now = performance.now()) { return Math.max(0, TURN_SEC - (now - this.turnStart) / 1000); }
+  // Online: a small ring next to the turn label; the number shows only for the last 10 s (then it turns red)
+  private drawTimer(now: number, cx: number, cy: number) {
+    const ctx = this.ctx, left = this.timeLeft(now), mine = this.current === this.online!.me, r = 10 * this.fs;
+    const busy = this.state !== 'idle' && this.state !== 'drawing';   // a throw is flying: the clock waits
+    const low = left <= 10;
+    ctx.save(); ctx.globalAlpha = mine ? 1 : 0.5;
+    ctx.lineWidth = 3; ctx.strokeStyle = 'rgba(255,255,255,0.18)';
+    ctx.beginPath(); ctx.arc(cx, cy, r, 0, 7); ctx.stroke();
+    ctx.strokeStyle = low ? COLORS.fuse : COLORS.accent;
+    ctx.beginPath(); ctx.arc(cx, cy, r, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * (busy ? 1 : left / TURN_SEC)); ctx.stroke();
+    if (low && !busy) {
+      ctx.fillStyle = COLORS.fuse; ctx.font = this.f(11); ctx.textAlign = 'center';
+      ctx.fillText(String(Math.ceil(left)), cx, cy + 4 * this.fs);
+    }
+    ctx.restore();
   }
 
   private drawAim(now: number) {
@@ -622,7 +839,7 @@ export class SlingEngine {
         const tx = s.aimX, ty = GY - CELL * 0.5;
         const x = s.sx + (tx - s.sx) * easeOut(t), y = s.sy + (ty - s.sy) * easeOut(t), size = CELL * 1.35 + (BLOCK - CELL * 1.35) * t;
         gummy(ctx, x - size / 2, y - size / 2, size, s.player);
-        if (t >= 1) this.gummyArrive(s);
+        if (t >= 1) { if (this.replay) this.replayGummyArrive(s, now); else this.gummyArrive(s); }
       } else {
         const tgt = { x: s.target.c * CELL + CELL / 2, y: GY + Math.max(-1, s.target.r) * CELL + CELL / 2 };
         const sr = BOMB_R_FAR * (2.6 - 1.6 * t);
@@ -631,8 +848,18 @@ export class SlingEngine {
         const x = s.sx + (tgt.x - s.sx) * easeOut(t);
         const y = t < 0.6 ? s.sy + (peak - s.sy) * easeOut(t / 0.6) : peak + (tgt.y - peak) * easeIn((t - 0.6) / 0.4);
         bombShape(ctx, x, y, BOMB_R_NEAR + (BOMB_R_FAR - BOMB_R_NEAR) * t);
-        if (t >= 1) { this.ripple = { x: tgt.x, y: tgt.y, at: now }; if (s.core) this.flashText('コア！'); this.bombArrive(s); }
+        if (t >= 1) { this.ripple = { x: tgt.x, y: tgt.y, at: now }; if (s.core) this.flashText('コア！'); if (this.replay) this.replayBombArrive(s, now); else this.bombArrive(s); }
       }
+    }
+    const fa = this.fallAnim;
+    if (fa && this.state === 'falling' && s) {
+      const t = fa.T ? Math.min(1, (now - fa.t0) / fa.T) : 1, e = easeIn(t);
+      gummy(ctx, fa.x0 + (fa.x1 - fa.x0) * easeOut(t) - BLOCK / 2, fa.y0 + (fa.y1 - fa.y0) * e - BLOCK / 2, BLOCK, s.player);
+    }
+    const sa = this.slideAnim;
+    if (sa && this.state === 'rolling') {
+      const t = Math.min(1, (now - sa.t0) / 320), e = easeOut(t);
+      bombShape(ctx, sa.x0 + (sa.x1 - sa.x0) * e, sa.y0 + (sa.y1 - sa.y0) * e, BOMB_R_FAR);
     }
     const b = this.body;
     if (b && this.state === 'falling' && s) { ctx.save(); ctx.translate(b.position.x, b.position.y); ctx.rotate(b.angle); gummy(ctx, -BLOCK / 2, -BLOCK / 2, BLOCK, s.player); ctx.restore(); }
@@ -753,17 +980,20 @@ export class SlingEngine {
         const { dx, dy, len } = this.pullVec();
         pulled(HOME.x + dx * 0.55, HOME.y + dy * 0.55, len);
       } else {
-        const demo = this.seen[this.holding] || this.isCpuTurn() ? null : this.demoPose(now);
+        const demo = this.seen[this.holding] || this.isOtherTurn() ? null : this.demoPose(now);
         if (demo && demo.press) {   // the ghost finger drags the gummy/bomb so the motion reads as "pull"
           pulled(HOME.x + (demo.x - HOME.x) * 0.55, HOME.y + (demo.y - HOME.y) * 0.55, 0);
         } else {
           // during the CPU's turn its gummy waits faded (not yours to grab) and shakes "no" if you touch it
-          const cpuTurn = this.isCpuTurn(), nk = (now - this.cpuNudgeAt) / 400;
-          const shakeX = cpuTurn && nk < 1 && !RM ? Math.sin(nk * Math.PI * 6) * 5 * (1 - nk) : 0;
-          ctx.globalAlpha = cpuTurn ? 0.45 : 1;
+          const cpuTurn = this.isOtherTurn(), nk = (now - this.cpuNudgeAt) / 400;
+          // online: the opponent picked it up — it wobbles a little so "they are aiming now" reads
+          const grab = this.isRemoteTurn() && this.remoteGrab && !RM;
+          const shakeX = cpuTurn && nk < 1 && !RM ? Math.sin(nk * Math.PI * 6) * 5 * (1 - nk)
+            : grab ? Math.sin((now - this.remoteGrabAt) / 70) * 2.5 : 0;
+          ctx.globalAlpha = cpuTurn ? (grab ? 0.7 : 0.45) : 1;
           ctx.lineWidth = 3;
           ctx.beginPath(); ctx.moveTo(HOME.x - 60, HOME.y); ctx.quadraticCurveTo(HOME.x, HOME.y + 18, HOME.x + 60, HOME.y); ctx.stroke();
-          drawHeld(HOME.x + shakeX, HOME.y + (RM || cpuTurn ? 0 : Math.sin(now / 260) * 2), cpuTurn ? 0.45 : 1);
+          drawHeld(HOME.x + shakeX, HOME.y + (RM || cpuTurn ? 0 : Math.sin(now / 260) * 2), cpuTurn ? (grab ? 0.7 : 0.45) : 1);
           ctx.globalAlpha = 1;
         }
         if (demo) this.drawFinger(demo);

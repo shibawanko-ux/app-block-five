@@ -5,13 +5,15 @@ import { CELL as BASE_CELL, DEFAULT_CONFIG, PREVIEW_ROWS, colsForPlayerCount } f
 import { checkWin, createBoard, isDraw } from './gameLogic';
 import { getCpuMove } from './cpuPlayer';
 import SlingGame from './sling/SlingGame';
+import type { SlingEngine, RemoteEv } from './sling/engine';
+import type { SPlayer } from './sling/rules';
 import MuteButton from './sling/MuteButton';
 import SoundTest from './sling/SoundTest';
 import { starPath, starPoints } from './sling/draw';
 import { setMusic } from './sling/sound';
 import { COLORS as THEME, FONTS } from './theme';
 import {
-  createRoom, joinRoom, emitDrop, emitSettle, emitBomb, emitSkip, startGame as startOnlineGame, endGame, leaveRoom,
+  createRoom, joinRoom, emitDrop, emitSettle, emitBomb, emitSkip, emitShot, emitGrab, startGame as startOnlineGame, endGame, leaveRoom,
   subscribeEvents, subscribeMeta, subscribeSeats, startPresence, rolesFor, getCid,
   MSG_NOT_FOUND, MSG_PLAYING, MSG_FULL,
 } from './firebase';
@@ -630,10 +632,15 @@ export default function App() {
   const [ui, setUi] = useState<UIState>(INIT_UI);
   // "ふたりで" now plays the pull-everything game (docs/requirements/2026-10-26_引っぱる操作の本体移行.md)
   const [slingOn, setSlingOn] = useState<false | '2player' | 'cpu'>(false);
+  // Online games use the pull controls (2026-12-06): the room/presence logic stays here, the game is SlingGame
+  const [slingOnline, setSlingOnline] = useState<SPlayer | null>(null);
+  const slingOnlineRef = useRef<SPlayer | null>(null);
+  const slingEngRef = useRef<SlingEngine | null>(null);
+  const slingLogRef = useRef<RemoteEv[]>([]);   // every move event of this game, replayed into each new engine (it may mount after events arrive, or twice in dev)
   // BGM: the menu tune on menus, the play tune while a game is on screen (starts after the first touch)
   useEffect(() => {
-    setMusic(slingOn || ui.status === 'playing' || ui.status === 'won' || ui.status === 'draw' ? 'play' : 'menu');
-  }, [slingOn, ui.status]);
+    setMusic(slingOn || slingOnline || ui.status === 'playing' || ui.status === 'won' || ui.status === 'draw' ? 'play' : 'menu');
+  }, [slingOn, slingOnline, ui.status]);
   const gameIdRef = useRef(0);   // bumps on start/quit so stale CPU timers don't move in a new game
   const [askQuit, setAskQuit] = useState(false);
 
@@ -687,7 +694,6 @@ export default function App() {
   const touchStartRef = useRef<{ x: number; y: number; time: number } | null>(null);
 
   // ── Online UI state ────────────────────────────────────────────────────────
-  const [selectedPlayerCount, setSelectedPlayerCount] = useState<PlayerCount>(2);
   const [connectedCount, setConnectedCount] = useState(1);
   const [waitingForStart, setWaitingForStart] = useState(false);
   const [canvasCols, setCanvasCols] = useState(CFG.cols);
@@ -834,7 +840,7 @@ export default function App() {
   const startTurnTimer = useCallback((player: Player) => {
     clearTurnTimer();
     if (uiRef.current.mode === 'cpu' && player === 'p2') return;
-    if (uiRef.current.mode === 'online' && onlineRef.current.over) return;   // the online game has ended
+    if (uiRef.current.mode === 'online') return;   // online uses the pull screen's own 30 s ring
 
     let remaining = TURN_TIMEOUT_SEC;
     setCountdown(remaining);
@@ -1137,12 +1143,12 @@ export default function App() {
   const handleInteract = (rawX: number, rawY: number) => {
     const s = uiRef.current;
     if (s.status !== 'playing' || explodeAnimRef.current) return;
+    if (s.mode === 'online') return;   // online is played on the pull screen
 
     if (actionModeRef.current === 'bomb') {
       // A block is still falling: the turn is already used, so no bomb this turn
       if (fallingRef.current) return;
       if (s.mode === 'cpu' && s.currentPlayer === 'p2') return;
-      if (s.mode === 'online' && s.currentPlayer !== onlineRef.current.myRole) return;
       const bCol = Math.floor(rawX / CELL);
       const bRow = Math.floor((rawY - GRID_Y) / CELL);
       if (rawY >= GRID_Y && bRow >= 0 && bRow < ROWS && bCol >= 0 && bCol < COLS) {
@@ -1159,13 +1165,11 @@ export default function App() {
     }
     if (fallingRef.current) return;
     if (s.mode === 'cpu' && s.currentPlayer === 'p2') return;
-    if (s.mode === 'online' && s.currentPlayer !== onlineRef.current.myRole) return;
     const x = Math.max(BLOCK / 2, Math.min(W - BLOCK / 2, rawX));
     isAutoDropRef.current = false;
     // A full column drops nothing: keep the timer running and send nothing
     if (!dropBlock(x, s.currentPlayer)) return;
     clearTurnTimer();
-    if (s.mode === 'online') emitDrop(onlineRef.current.roomCode, s.currentPlayer, turnNoRef.current, x);
   };
 
   // ── Mouse events ──────────────────────────────────────────────────────────
@@ -1300,16 +1304,8 @@ export default function App() {
     // Guest receives 'start' from host — initialize game
     if (ev.type === 'start' && ev.playerCount != null) {
       if (uiRef.current.status === 'playing') return;
-      const pc = ev.playerCount;
-      resetBoardWidth(pc);
-      clearPhysics();
-      timeoutStreakRef.current = { p1: 0, p2: 0, p3: 0, p4: 0 };
-      setTimeoutWarnPlayer(null);
-      turnNoRef.current = 0;
-      lastProgressRef.current = Date.now();
-      setWaitingForStart(false);
-      patchUi({ status: 'playing', mode: 'online', currentPlayer: 'p1', winner: null, winResult: null });
-      startTurnTimer('p1');
+      if (ev.player !== 'p1' || !fromSeat(ev)) return;   // only the host's own tab starts the game
+      openSlingOnline();
       return;
     }
 
@@ -1506,7 +1502,7 @@ export default function App() {
     endOnline(MSG_SELF_LOST);
   };
 
-  const isResultShown = () => uiRef.current.status === 'won' || uiRef.current.status === 'draw';
+  const isResultShown = () => uiRef.current.status === 'won' || uiRef.current.status === 'draw' || !!slingEngRef.current?.gameOver;
 
   const endMessage = (meta: RoomMeta): string => {
     const me = onlineRef.current.myRole;
@@ -1575,15 +1571,40 @@ export default function App() {
     const o = onlineRef.current;
     if (o.over || !o.roomCode || o.myRole !== 'p1' || uiRef.current.status !== 'waiting') return;
     o.started = true;
-    const pc = o.playerCount;
-    resetBoardWidth(pc);
+    openSlingOnline();
+  };
+
+  /** Both sides: the game has started — show the pull screen (idempotent). */
+  const openSlingOnline = () => {
+    const o = onlineRef.current;
+    if (o.over || !o.roomCode || slingOnlineRef.current) return;
     clearPhysics();
-    timeoutStreakRef.current = { p1: 0, p2: 0, p3: 0, p4: 0 };
-    setTimeoutWarnPlayer(null);
+    clearTurnTimer();
     turnNoRef.current = 0;
     lastProgressRef.current = Date.now();
+    setWaitingForStart(false);
+    // status 'playing' keeps the room watchers (grace, stall) running; the old board underneath takes no input online
     patchUi({ status: 'playing', mode: 'online', currentPlayer: 'p1', winner: null, winResult: null });
-    startTurnTimer('p1');
+    slingOnlineRef.current = o.myRole as SPlayer;
+    setSlingOnline(o.myRole as SPlayer);
+  };
+
+  // The pull screen's engine reports here; it is created after the screen mounts
+  const onSlingEngine = (eng: SlingEngine | null) => {
+    slingEngRef.current = eng;
+    if (eng) slingLogRef.current.forEach(ev => eng.enqueueRemote(ev));   // a fresh engine starts at move 0: old moves apply in order
+  };
+  /** The event really comes from the tab sitting in the seat it claims (not just any client writing to the room). */
+  const fromSeat = (ev: RoomEvent) => {
+    const seat = onlineRef.current.seats[ev.player];
+    return !!seat && seat.cid === ev.cid;
+  };
+  const toSling = (ev: RoomEvent) => {
+    if ((ev.player !== 'p1' && ev.player !== 'p2') || !fromSeat(ev)) return;
+    if (ev.type !== 'grab') lastProgressRef.current = Date.now();
+    const rev: RemoteEv = { type: ev.type as RemoteEv['type'], player: ev.player, turn: ev.turn, shot: ev.shot, on: ev.on };
+    slingLogRef.current.push(rev);
+    slingEngRef.current?.enqueueRemote(rev);
   };
 
   const onConnRef = useRef<(connected: boolean) => void>(() => {});
@@ -1608,12 +1629,17 @@ export default function App() {
     o.seats = {};
     o.seatsLoaded = false;
     remoteQueueRef.current = [];
+    slingLogRef.current = [];
     offlineSinceRef.current = {};
     selfOfflineSinceRef.current = null;
     turnNoRef.current = 0;
     o.unsubs.push(subscribeMeta(code, m => onMetaRef.current(m)));
     o.unsubs.push(subscribeSeats(code, s => onSeatsRef.current(s)));
-    o.unsubs.push(subscribeEvents(code, ev => { enqueueRemote(ev); drainRemoteRef.current(); }));
+    o.unsubs.push(subscribeEvents(code, ev => {
+      if (ev.type === 'shot' || ev.type === 'skip' || ev.type === 'grab') { toSling(ev); return; }
+      if (ev.type !== 'start') return;   // v3 rooms carry no drop-control moves
+      enqueueRemote(ev); drainRemoteRef.current();
+    }));
     o.presence = startPresence(code, role, 'waiting', c => onConnRef.current(c), () => {
       // our seat was taken while we were away (waiting) or is gone (playing)
       if (onlineRef.current.roomCode !== code) return;
@@ -1628,7 +1654,10 @@ export default function App() {
     const o = onlineRef.current;
     const s = uiRef.current;
     if (!o.roomCode || o.over || s.mode !== 'online') return;
+    if (isResultShown()) { setNetBanner(null); return; }   // a result is on screen: nothing more to watch
     const gameOn = s.status === 'playing';
+    const eng = slingEngRef.current;
+    const curP: Player = eng ? eng.current : s.currentPlayer;
     const waitingGuest = s.status === 'waiting' && o.myRole !== 'p1';
     if (!gameOn && !waitingGuest) { setNetBanner(null); return; }
     const now = Date.now();
@@ -1666,17 +1695,18 @@ export default function App() {
         endOnline(`${name}が もどってこなかったよ。また あそぼうね`);
         return;
       }
-      setNetBanner(gameOn && s.currentPlayer === o.myRole
+      setNetBanner(gameOn && curP === o.myRole
         ? `${name}が もどるのを まってるよ（あと ${left}びょう）。そのまま あそんでね`
         : `${name}が もどるのを まってるよ（あと ${left}びょう）`);
       return;
     }
     setNetBanner(null);
 
-    if (gameOn && s.currentPlayer !== o.myRole) {
-      if (explodeAnimRef.current) lastProgressRef.current = now;
+    if (gameOn && curP !== o.myRole) {
+      // their throw is still being shown, or arrived but this tab is in the background: they are not stalled
+      if (explodeAnimRef.current || document.hidden || (eng && (eng.state !== 'idle' || eng.pendingRemote() > 0))) lastProgressRef.current = now;
       else if (now - lastProgressRef.current > STALL_MS) {
-        const p = s.currentPlayer;
+        const p = curP;
         endGame(o.roomCode, 'stall', p).catch(() => {});
         endOnline(`${playerLabel(p)}の ばんが すすまなかったので おしまい`);
       }
@@ -1696,7 +1726,7 @@ export default function App() {
     setOnlineError('');
     setConnectedCount(1);
     try {
-      const playerCount = selectedPlayerCount;
+      const playerCount: PlayerCount = 2;   // the pull controls are for two
       const code = await createRoom(playerCount);
       setCreatedCode(code);
       clearPhysics();
@@ -1758,6 +1788,10 @@ export default function App() {
     }
     o.over = false;
     o.started = false;
+    slingOnlineRef.current = null;
+    slingEngRef.current = null;
+    slingLogRef.current = [];
+    setSlingOnline(null);
     remoteQueueRef.current = [];
     offlineSinceRef.current = {};
     selfOfflineSinceRef.current = null;
@@ -1818,7 +1852,8 @@ export default function App() {
     <div style={{ minHeight: '100vh', background: `radial-gradient(120% 70% at 50% 0%, ${THEME.bgTop} 0%, ${THEME.bg} 60%)`, color: THEME.text, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: 14, padding: 16, fontFamily: FONTS.body }}>
 
       {/* Turn band — the current player's color + mark, readable from a distance */}
-      {(ui.status === 'playing' || ui.status === 'won' || ui.status === 'draw' || ui.status === 'waiting') && (() => {
+      {/* online games are on the pull screen: the old band (and its quit button) is not drawn under it */}
+      {!slingOnline && (ui.status === 'playing' || ui.status === 'won' || ui.status === 'draw' || ui.status === 'waiting') && (() => {
         const clr = statusColor();
         const markPlayer: Player | null =
           ui.status === 'won' ? ui.winner : ui.status === 'playing' ? ui.currentPlayer : null;
@@ -1919,21 +1954,14 @@ export default function App() {
             display: 'flex', flexDirection: 'column',
             alignItems: 'center', justifyContent: 'center', gap: 24,
           }}>
-            <div style={{ fontSize: 48 }}>⏳</div>
-            <div style={{ color: '#36C2F0', fontSize: 18, fontWeight: 700 }}>
-              ホストがゲームを準備中…
-            </div>
-            <div style={{ color: '#FFE14D', fontSize: 15, fontWeight: 700 }}>
-              {connectedCount} 人が接続中
-            </div>
-            <div style={{ color: '#BFAED6', fontSize: 13 }}>
-              全員が揃うまで待ちます
+            <div style={{ color: '#36C2F0', fontSize: 18, fontWeight: 700, fontFamily: FONTS.heading, textAlign: 'center', padding: '0 16px' }}>
+              ソーダが はじめるのを まってるよ
             </div>
             <button
               onClick={() => { leaveOnlineRoom(); patchUi({ status: 'idle', mode: 'online' }); }}
               style={{ padding: '10px 28px', borderRadius: 10, border: 'none', background: 'rgba(255,255,255,0.2)', color: '#fff', fontSize: 14, cursor: 'pointer', fontFamily: 'inherit' }}
             >
-              キャンセル
+              もどる
             </button>
           </div>
         )}
@@ -1976,11 +2004,11 @@ export default function App() {
                 </p>
               </div>
               <div style={{ display: 'flex', flexDirection: 'column', gap: 12, width: '100%', maxWidth: 280, padding: '0 16px' }}>
-                {/* Until online moves to the pull controls, the new games sit on top (docs/requirements/2026-10-26_引っぱる操作の本体移行.md) */}
+                {/* All three use the pull controls (online moved 2026-12-06) */}
                 {([
                   { mode: '2player' as GameMode, label: 'ふたりで（1台を交代で）', note: '', badge: true, bg: THEME.accent, fg: THEME.bg },
                   { mode: 'cpu'     as GameMode, label: 'CPUとあそぶ', note: '', badge: true, bg: THEME.sub, fg: THEME.bg },
-                  { mode: 'online'  as GameMode, label: 'オンライン対戦', note: 'まえの あそびかた（おとす）', badge: false, bg: 'transparent', fg: THEME.text },
+                  { mode: 'online'  as GameMode, label: 'オンライン対戦', note: '', badge: true, bg: 'transparent', fg: THEME.text },
                 ]).map(({ mode, label, note, badge, bg, fg }) => (
                   <button key={mode}
                     onClick={() => {
@@ -2032,29 +2060,7 @@ export default function App() {
               {onlineScreen === 'menu' && (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 14, alignItems: 'center' }}>
 
-                  {/* Player count selector */}
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: 8, alignItems: 'center' }}>
-                    <div style={{ color: '#BFAED6', fontSize: 11, letterSpacing: 2, textTransform: 'uppercase' }}>プレイ人数</div>
-                    <div style={{ display: 'flex', gap: 8 }}>
-                      {([2, 3, 4] as PlayerCount[]).map(n => (
-                        <button
-                          key={n}
-                          onClick={() => setSelectedPlayerCount(n)}
-                          style={{
-                            width: 56, height: 40, borderRadius: 8,
-                            border: `1.5px solid ${selectedPlayerCount === n ? '#FFE14D' : 'rgba(255,255,255,0.12)'}`,
-                            background: selectedPlayerCount === n ? 'rgba(255,225,77,0.15)' : 'transparent',
-                            color: selectedPlayerCount === n ? '#FFE14D' : '#BFAED6',
-                            fontSize: 16, fontWeight: 700,
-                            cursor: 'pointer', fontFamily: 'inherit',
-                          }}
-                        >
-                          {n}人
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-
+                  {/* Online is two players only (the pull controls); the 2–4 selector is gone */}
                   <button
                     onClick={createOnlineRoom}
                     disabled={isConnecting}
@@ -2146,7 +2152,7 @@ export default function App() {
                   みんなを待っています
                 </div>
                 <p style={{ color: '#FFE14D', fontSize: 16, fontWeight: 700, marginTop: 10 }}>
-                  {connectedCount} / {selectedPlayerCount} 人参加済み
+                  {connectedCount} / 2 人参加済み
                 </p>
                 <p style={{ color: '#BFAED6', fontSize: 12, marginTop: 4 }}>
                   このコードを友だちに教えてね
@@ -2212,7 +2218,7 @@ export default function App() {
       </div>
 
       {/* Bottom bar — always shown while playing (fixed height) so the board never shifts */}
-      {ui.status === 'playing' && (() => {
+      {ui.status === 'playing' && !slingOnline && (() => {
         const isMyTurn =
           !(ui.mode === 'cpu' && ui.currentPlayer === 'p2') &&
           !(ui.mode === 'online' && ui.currentPlayer !== onlineRef.current.myRole);
@@ -2281,6 +2287,20 @@ export default function App() {
       })()}
 
       {slingOn && <SlingGame key={slingOn} cpu={slingOn === 'cpu'} onMenu={() => setSlingOn(false)} />}
+      {slingOnline && (
+        <SlingGame key="online" onMenu={resetGame} online={{
+          me: slingOnline,
+          banner: netBanner,
+          endMsg: disconnectMsg,
+          onEngine: onSlingEngine,
+          // a refused write would leave the two screens on different moves: end the game instead
+          // nothing is sent once the room is left or the game has ended (the screen may still be closing)
+          onShot: (turn, player, shot) => { const o = onlineRef.current; if (!o.roomCode || o.over) return; lastProgressRef.current = Date.now(); emitShot(o.roomCode, player, turn, shot).catch(() => onlineDesyncRef.current()); },
+          onSkip: (turn, player) => { const o = onlineRef.current; if (!o.roomCode || o.over) return; lastProgressRef.current = Date.now(); emitSkip(o.roomCode, player, turn).catch(() => onlineDesyncRef.current()); },
+          onGrab: (turn, player, on) => { const o = onlineRef.current; if (!o.roomCode || o.over) return; emitGrab(o.roomCode, player, turn, on).catch(() => {}); },
+          onDesync: () => onlineDesyncRef.current(),
+        }} />
+      )}
 
       {new URLSearchParams(location.search).has('sounds') && <SoundTest />}
 
