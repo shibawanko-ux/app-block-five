@@ -73,3 +73,11 @@ body {
   .rotate-phone { animation: none; }
   .rotate-hint { animation: none; }
 }
+/* online 3–4: the turn came back to this screen → the band lights up once (opacity only, kept with reduced motion) */
+.band-flash { animation: band-flash 0.6s ease-out both; }
+@keyframes band-flash { 0% { opacity: 0; } 30% { opacity: 1; } 100% { opacity: 0; } }
+/* online lobby: a seat fills in */
+.seat-in { animation: seat-in 0.32s ease-out both; }
+@keyframes seat-in { from { opacity: 0; transform: scale(0.9); } to { opacity: 1; transform: none; } }
+@media (prefers-reduced-motion: reduce) { .seat-in { animation: band-flash-fade 0.32s ease-out both; } }
+@keyframes band-flash-fade { from { opacity: 0; } to { opacity: 1; } }

@@ -1,14 +1,14 @@
 // "Pull everything" play screen for two people on one device (DESIGN.md §4–5).
 import { useEffect, useRef, useState } from 'react';
 import { COLORS as THEME, FONTS } from '../theme';
-import { H, ONLINE_TEXT, SlingEngine, W, type OnlineLink, type SlingUi } from './engine';
-import { starPath } from './draw';
+import { CELL, H, ONLINE_TEXT, SlingEngine, type OnlineLink, type SlingUi } from './engine';
+import { HEART_SVG, MARK_INK, TRI_PTS, starPath } from './draw';
 import MuteButton from './MuteButton';
 import { unlock } from './sound';
-import { BOMB_EVERY, NAME, other, type SPlayer } from './rules';
+import { BOMB_EVERY, NAME, colsFor, type SPlayer } from './rules';
 
 
-const TONE = { p1: THEME.p1, p2: THEME.p2 };
+const TONE = { p1: THEME.p1, p2: THEME.p2, p3: THEME.p3, p4: THEME.p4 };
 const SOFT = THEME.soft;
 const hexA = (hex: string, a: number) => hex + Math.round(a * 255).toString(16).padStart(2, '0');
 
@@ -21,9 +21,10 @@ export function PlayerChip({ player, size }: { player: SPlayer; size: number }) 
       boxShadow: 'inset 0 -3px 0 rgba(0,0,0,0.22), inset 0 2px 0 rgba(255,255,255,0.35)',
     }}>
       {player === 'p1'
-        ? <span style={{ width: size * 0.4, height: size * 0.4, borderRadius: '50%', border: `${Math.max(2, size * 0.09)}px solid rgba(255,255,255,0.85)` }} />
+        ? <span style={{ width: size * 0.4, height: size * 0.4, borderRadius: '50%', border: `${Math.max(2, size * 0.09)}px solid ${MARK_INK.p1}` }} />
         : <svg width={size * 0.6} height={size * 0.6} viewBox="-1 -1 2 2" aria-hidden>
-            <path d={starPath(0.95, 0.42)} fill="none" stroke="rgba(120,30,10,0.6)" strokeWidth={0.24} strokeLinejoin="round" />
+            <path d={player === 'p2' ? starPath(0.95, 0.42) : player === 'p3' ? 'M' + TRI_PTS.map(([x, y]) => `${x * 0.9} ${y * 0.9}`).join('L') + 'Z' : HEART_SVG}
+              fill="none" stroke={MARK_INK[player]} strokeWidth={0.24} strokeLinejoin="round" />
           </svg>}
     </span>
   );
@@ -45,10 +46,11 @@ function BombBall({ size = 26 }: { size?: number }) {
   );
 }
 
-/** Online play (2 players): the room, presence and network live in App; this screen throws and shows. */
+/** Online play (2–4 players): the room, presence and network live in App; this screen throws and shows. */
 export interface SlingOnline extends OnlineLink {
   banner: string | null;      // disconnect notice (shown in the bottom bar, the board never moves)
   endMsg: string;             // the game ended without a winner (left / gone / no response / lost)
+  voided?: boolean;           // this screen's own last throw was never accepted (the others spent the turn): the result shown here does not count
   onEngine: (eng: SlingEngine | null) => void;
 }
 
@@ -61,7 +63,22 @@ const OT = {
   winMine: 'やったね！ またあそぼう',
   winTheirs: 'おしい！ つぎは かてるよ',
   toMenu: 'メニューへ',
+  bombHintMulti: 'ばくだんを ひいて\nきんいろで はなす',
+  winners: (n: number, all: boolean) => all ? 'みんなの かち！' : n === 2 ? 'ふたりの かち！' : `${n}にんの かち！`,
 };
+
+/** Online 3–4: one opponent in the bottom bar — chip, bombs left, a ring on whoever throws now, faded with a slash once they left */
+function OppChip({ player, bombs, now, out, size }: { player: SPlayer; bombs: number; now: boolean; out: boolean; size: number }) {
+  return (
+    <span aria-label={`${NAME[player]} ばくだん ${bombs}${out ? '（ぬけた）' : now ? '（いま なげる）' : ''}`} style={{ position: 'relative', display: 'inline-grid', placeItems: 'center', flexShrink: 0 }}>
+      {now && !out && <span style={{ position: 'absolute', inset: -4, borderRadius: '38%', boxShadow: `0 0 0 2.5px ${THEME.accent}` }} />}
+      <span style={{ display: 'inline-grid', opacity: out ? 0.45 : 1, filter: out ? 'saturate(0.5)' : undefined }}><PlayerChip player={player} size={size} /></span>
+      {out
+        ? <span style={{ position: 'absolute', width: 2.5, height: size * 1.25, background: SOFT, borderRadius: 2, transform: 'rotate(40deg)' }} />
+        : <span style={{ position: 'absolute', bottom: -7, right: -9, padding: '1px 5px', borderRadius: 999, background: bombs > 0 ? '#D9244A' : '#5A4A6E', color: '#fff', fontSize: 10, fontWeight: 900, lineHeight: 1.3 }}>×{bombs}</span>}
+    </span>
+  );
+}
 
 export default function SlingGame({ onMenu, cpu = false, online }: { onMenu: () => void; cpu?: boolean; online?: SlingOnline }) {
   const cvRef = useRef<HTMLCanvasElement>(null);
@@ -80,6 +97,7 @@ export default function SlingGame({ onMenu, cpu = false, online }: { onMenu: () 
   useEffect(() => {
     const link: OnlineLink | undefined = onlineRef.current && {
       me: onlineRef.current.me,
+      players: onlineRef.current.players,
       onShot: (t, p, sh) => onlineRef.current?.onShot(t, p, sh),
       onSkip: (t, p) => onlineRef.current?.onSkip(t, p),
       onGrab: (t, p, on) => onlineRef.current?.onGrab(t, p, on),
@@ -92,6 +110,16 @@ export default function SlingGame({ onMenu, cpu = false, online }: { onMenu: () 
     if (new URLSearchParams(location.search).has('debug')) dbg.__sling = eng;
     return () => { onlineRef.current?.onEngine(null); eng.destroy(); engRef.current = null; delete dbg.__sling; };
   }, [cpu, isOnline]);
+  // online 3–4: "someone left" stays in the bottom bar for a few seconds
+  const [notice, setNotice] = useState('');
+  const noticeId = ui?.notice?.id ?? 0;
+  useEffect(() => {
+    if (!noticeId || !ui?.notice) return;
+    setNotice(ui.notice.text);
+    const t = setTimeout(() => setNotice(''), 3500);
+    return () => clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [noticeId]);
   const endMsg = online?.endMsg ?? '';
   useEffect(() => { if (endMsg) engRef.current?.freeze(); }, [endMsg]);
 
@@ -112,21 +140,29 @@ export default function SlingGame({ onMenu, cpu = false, online }: { onMenu: () 
     return () => clearTimeout(t);
   }, [gameOver]);
 
-  const names: Record<SPlayer, string> = { p1: NAME.p1, p2: cpu ? 'CPU' : NAME.p2 };
+  const names: Record<SPlayer, string> = { p1: NAME.p1, p2: cpu ? 'CPU' : NAME.p2, p3: NAME.p3, p4: NAME.p4 };
   const me = online?.me;
   const ended = !!endMsg;   // online: ended without a result
+  const noResult = ended && (!ui?.gameOver || !!online?.voided);   // the end message replaces a result that did not count
   const showResult = !!ui?.gameOver || ended;
-  const width = boardW, k = boardW / W, sz = (px: number, min = 0) => Math.max(min, Math.round(px * k));
+  // 3–4 players get a wider jar (11/12 columns) in the same width; the band and bars keep the 10-column scale
+  const W = (online ? colsFor(online.players.length) : 10) * CELL;
+  const width = boardW, k = boardW / (10 * CELL), sz = (px: number, min = 0) => Math.max(min, Math.round(px * k));
   const markP: SPlayer | null = ui ? (ui.isDraw ? null : ui.winner || ui.current) : null;
   const tone = markP ? TONE[markP].base : '#FFFFFF';
   // after a win the band says what happened; the winner's name is only on the result card (not twice)
-  const bandText = !ui ? '' : ended && !ui.gameOver ? OT.ended : ui.isDraw ? 'ひきわけ！' : ui.winner ? (ui.endNote || '5つ そろった！')
+  const bandText = !ui ? '' : noResult ? OT.ended : ui.isDraw ? 'ひきわけ！' : ui.winner ? (ui.full ? 'いっぱい！' : ui.endNote || '5つ そろった！')
     : me && ui.current === me ? ONLINE_TEXT.myTurn : `${names[ui.current]}の ばん`;
   // The band and the jar never move: their top is fixed from the playing layout, and the result card just grows downward
   // (the space below is sized for the taller result card; on narrow boards its buttons wrap onto a second row)
   const bandH = Math.max(sz(54, 54), sz(40, 44) + 12), barH = sz(56, 56);
   const resultH = boardW < 330 ? Math.max(120, sz(125)) : Math.max(84, sz(84));
   const topPad = Math.max(16, Math.floor((vh - (bandH + 10 + boardW * H / W + 10 + Math.max(barH, resultH))) / 2));
+  const multi = (online?.players.length ?? 2) > 2;
+  // 3–4 players: the bomb button and its dots always show this screen's own bombs; the others are chips on the right
+  const bp: SPlayer | null = ui ? (multi && me ? me : ui.current) : null;
+  const myBombs = ui && bp ? ui.bombs[bp] : 0;
+  const opps: SPlayer[] = multi && me && online ? (() => { const ps = online.players, i = ps.indexOf(me); return [...ps.slice(i + 1), ...ps.slice(0, i)]; })() : [];
   const have = ui ? ui.bombs[ui.current] : 0;
   const holdingBomb = ui?.holding === 'bomb';
   const btnDisabled = !ui || ui.gameOver || ui.busy || ui.cpuTurn || ui.remoteTurn || ended || (!holdingBomb && have === 0);
@@ -134,10 +170,11 @@ export default function SlingGame({ onMenu, cpu = false, online }: { onMenu: () 
   const hint = !ui || ui.gameOver ? ''
     : online?.banner ? online.banner
     : online && askQuit ? OT.quitWarn
+    : notice ? notice
     : ui.cpuTurn ? 'CPUが かんがえ中…'
     : ui.remoteTurn ? (ui.remoteGrab ? OT.theirGrab(names[ui.current]) : OT.theirTurn(names[ui.current]))
     : ui.busy ? ''
-    : holdingBomb ? 'よこで ねらう・すこし ひくほど うえ。きんいろで はなすと つよい'
+    : holdingBomb ? (multi ? OT.bombHintMulti : 'よこで ねらう・すこし ひくほど うえ。きんいろで はなすと つよい')
     : ui.bombUsed[ui.current] ? 'ばくだんは もう つかったよ（1しあい 1かい）'
     : have === 0 ? `ばくだんまで あと${BOMB_EVERY - ui.charge[ui.current]}かい` : 'ばくだんボタンを おすと つかえるよ！';
 
@@ -148,8 +185,9 @@ export default function SlingGame({ onMenu, cpu = false, online }: { onMenu: () 
         width, minHeight: bandH, boxSizing: 'border-box', display: 'flex', flexWrap: 'nowrap', alignItems: 'center', gap: 6, padding: '6px 10px 6px 14px', borderRadius: 16,
         background: ui?.isDraw ? 'rgba(255,255,255,0.08)' : `linear-gradient(90deg, ${hexA(tone, 0.35)}, ${hexA(tone, 0.08)})`,
         boxShadow: ui?.isDraw ? 'inset 0 0 0 2px rgba(255,255,255,0.3)' : `inset 0 0 0 2px ${hexA(tone, 0.6)}`,
-        transition: 'background 0.25s ease-out, box-shadow 0.25s ease-out',
+        transition: 'background 0.25s ease-out, box-shadow 0.25s ease-out', position: 'relative',
       }}>
+        {multi && !!ui?.myTurnId && <span key={ui.myTurnId} className="band-flash" aria-hidden style={{ position: 'absolute', inset: 0, borderRadius: 16, pointerEvents: 'none', background: hexA(tone, 0.35), boxShadow: `inset 0 0 0 2px ${tone}` }} />}
         {markP && <PlayerChip player={markP} size={sz(22, 22)} />}
         <span style={{ fontFamily: FONTS.heading, fontSize: sz(15, 15), whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', minWidth: 0, flex: '0 1 auto' }}>{bandText}</span>
         <span style={{ marginLeft: 'auto', display: 'flex' }}><MuteButton size={sz(40, 44)} /></span>
@@ -169,7 +207,9 @@ export default function SlingGame({ onMenu, cpu = false, online }: { onMenu: () 
       {/* Bottom bar while playing, result card once the game is decided (same place) */}
       {ui && !showResult && (
         <div style={{ width, height: barH, display: 'flex', alignItems: 'center', gap: 10 }}>
-          <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center' }}>
+          <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', position: 'relative' }}>
+            {/* 3–4 players: this screen's own colour stays visible on others' turns (outside the button, so it is never dimmed) */}
+            {multi && me && <span style={{ position: 'absolute', top: -7, left: -7, zIndex: 1, display: 'inline-grid', pointerEvents: 'none' }}><PlayerChip player={me} size={18} /></span>}
             <button
               onClick={() => engRef.current?.toggleBomb()}
               disabled={btnDisabled}
@@ -184,30 +224,35 @@ export default function SlingGame({ onMenu, cpu = false, online }: { onMenu: () 
               }}
             >
               <BombBall size={sz(26, 24)} />
-              <span style={{ position: 'absolute', bottom: -6, right: -6, padding: '2px 6px', borderRadius: 999, background: have > 0 ? '#D9244A' : '#5A4A6E', color: '#fff', fontSize: sz(11, 11), fontWeight: 900 }}>×{have}</span>
+              <span style={{ position: 'absolute', bottom: -6, right: -6, padding: '2px 6px', borderRadius: 999, background: myBombs > 0 ? '#D9244A' : '#5A4A6E', color: '#fff', fontSize: sz(11, 11), fontWeight: 900 }}>×{myBombs}</span>
             </button>
-            <div style={{ display: 'flex', gap: 4, marginTop: 4 }} aria-label={`ばくだんまで ${ui.charge[ui.current]}/${BOMB_EVERY}`}>
+            <div style={{ display: 'flex', gap: 4, marginTop: 4 }} aria-label={`ばくだんまで ${ui.charge[bp!]}/${BOMB_EVERY}`}>
               {Array.from({ length: BOMB_EVERY }, (_, i) => (
-                <i key={i} style={{ width: sz(6, 6), height: sz(6, 6), borderRadius: '50%', background: ui.bombUsed[ui.current] ? 'rgba(255,255,255,0.08)' : i < ui.charge[ui.current] ? THEME.accent : 'rgba(255,255,255,0.2)' }} />
+                <i key={i} style={{ width: sz(6, 6), height: sz(6, 6), borderRadius: '50%', background: ui.bombUsed[bp!] ? 'rgba(255,255,255,0.08)' : i < ui.charge[bp!] ? THEME.accent : 'rgba(255,255,255,0.2)' }} />
               ))}
             </div>
           </div>
-          <span role={online?.banner ? 'status' : undefined} style={{
-            flex: 1, minWidth: 0, fontSize: sz(14, 14), fontWeight: 800, color: SOFT, lineHeight: 1.4, lineBreak: 'strict', wordBreak: 'keep-all', overflowWrap: 'anywhere',
-            ...(online?.banner ? { padding: '4px 8px', borderRadius: 10, background: 'rgba(255,59,92,0.16)', boxShadow: 'inset 0 0 0 1.5px rgba(255,59,92,0.5)', color: THEME.text } : {}),
+          <span role={online?.banner || notice ? 'status' : undefined} style={{
+            flex: 1, minWidth: 0, fontSize: notice && hint === notice ? sz(13, 12) : sz(14, 14), fontWeight: 800, color: SOFT, lineHeight: 1.4, lineBreak: 'strict', wordBreak: 'keep-all', overflowWrap: 'anywhere', whiteSpace: 'pre-line',
+            ...(online?.banner || (notice && hint === notice) ? { padding: '4px 8px', borderRadius: 10, background: 'rgba(255,59,92,0.16)', boxShadow: 'inset 0 0 0 1.5px rgba(255,59,92,0.5)', color: THEME.text } : {}),
           }}>{hint}</span>
-          <span style={{ fontSize: sz(13, 13), fontWeight: 800, color: SOFT, whiteSpace: 'nowrap' }}>あいて ×{ui.bombs[other(ui.current)]}</span>
+          {multi && <span style={{ display: 'flex', gap: 7, alignItems: 'center', paddingRight: 9, paddingBottom: 4 }}>
+            {opps.map(p => <OppChip key={p} player={p} bombs={ui.bombs[p]} now={ui.current === p} out={ui.out.includes(p)} size={26} />)}
+          </span>}
+          {!multi && <span style={{ fontSize: sz(13, 13), fontWeight: 800, color: SOFT, whiteSpace: 'nowrap' }}>あいて ×{ui.bombs[ui.next]}</span>}
         </div>
       )}
       {ui && showResult && online && (
         <div className="result-rise" style={{ width, display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 10, padding: '12px 14px', borderRadius: 16, background: 'rgba(255,255,255,0.08)', boxShadow: `inset 0 0 0 2px ${THEME.glass}` }}>
-          {!ended && ui.winner && <PlayerChip player={ui.winner} size={sz(28, 26)} />}
+          {!ended && ui.winners.map(w => <PlayerChip key={w} player={w} size={sz(28, 26)} />)}
           <div style={{ flex: '1 1 auto', minWidth: 0 }}>
-            {ended && !ui.gameOver
-              ? <div style={{ fontFamily: FONTS.heading, fontSize: sz(15, 14), lineHeight: 1.45, lineBreak: 'strict', wordBreak: 'keep-all', overflowWrap: 'anywhere' }}>{endMsg}</div>
+            {noResult
+              ? <div style={{ fontFamily: FONTS.heading, fontSize: sz(15, 14), lineHeight: 1.45, lineBreak: 'strict', wordBreak: 'keep-all', overflowWrap: 'anywhere', whiteSpace: 'pre-line' }}>{endMsg}</div>
               : <>
-                  <div style={{ fontFamily: FONTS.heading, fontSize: sz(16, 15), whiteSpace: 'nowrap' }}>{ui.winner ? (ui.winner === me ? 'あなたの かち！' : `${names[ui.winner]}の かち！`) : 'ひきわけ！'}</div>
-                  {ui.winner && <div style={{ fontSize: sz(14, 13), color: SOFT, fontWeight: 800, marginTop: 2, whiteSpace: 'nowrap' }}>{ui.winner === me ? OT.winMine : OT.winTheirs}</div>}
+                  <div style={{ fontFamily: FONTS.heading, fontSize: sz(16, 15), whiteSpace: 'nowrap' }}>{!ui.winner ? 'ひきわけ！'
+                    : ui.winners.length > 1 ? OT.winners(ui.winners.length, ui.winners.length === ui.players.filter(p => !ui.out.includes(p)).length)
+                    : me && ui.winners[0] === me ? 'あなたの かち！' : `${names[ui.winners[0]]}の かち！`}</div>
+                  {ui.winner && <div style={{ fontSize: sz(14, 13), color: SOFT, fontWeight: 800, marginTop: 2, whiteSpace: 'nowrap' }}>{ui.full ? ui.endNote : me && ui.winners.includes(me) ? OT.winMine : OT.winTheirs}</div>}
                 </>}
           </div>
           <button id="menuBtn" disabled={!againReady} onClick={onMenu} style={{

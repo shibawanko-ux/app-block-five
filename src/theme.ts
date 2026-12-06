@@ -8,6 +8,9 @@ export const COLORS = {
   glass: 'rgba(255,255,255,0.20)',
   p1: { base: '#36C2F0', light: '#6FD8FA', deep: '#1B8FBF' },
   p2: { base: '#FF7A59', light: '#FFA184', deep: '#D9532F' },
+  // p3 melon / p4 peach (DESIGN.md §2)
+  p3: { base: '#66D98A', light: '#9BEBB2', deep: '#2E9E5B' },
+  p4: { base: '#FF77C0', light: '#FFA6D6', deep: '#D6449A' },
   bomb: '#2A2A2A',
   fuse: '#FF3B5C',
   accent: '#FFE14D',

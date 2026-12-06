@@ -1,18 +1,25 @@
 // Board rules for the "pull everything" game (no physics here, so it stays easy to test).
 // Values mirror wireframes/sling-play-mock.html and docs/requirements/2026-10-26_引っぱる操作の本体移行.md.
 
-export type SPlayer = 'p1' | 'p2';
+export type SPlayer = 'p1' | 'p2' | 'p3' | 'p4';
+export const ALL_SP: SPlayer[] = ['p1', 'p2', 'p3', 'p4'];
 export type SCell = SPlayer | null;
 export type SGrid = SCell[][];
 export type BlastLevel = 1 | 2 | 3 | 4;
 
-export const COLS = 10;
+/** Columns grow with the players so a bigger table still has room (2: 10, 3: 11, 4: 12). Set before a board is made. */
+export let COLS = 10;
+export const colsFor = (players: number) => (players >= 4 ? 12 : players === 3 ? 11 : 10);
+export function setCols(n: number) { COLS = n; }
 export const ROWS = 10;
 export const WIN_LEN = 5;
 export const BOMB_EVERY = 5;   // gummies thrown per bomb
 
-export const NAME: Record<SPlayer, string> = { p1: 'ソーダ', p2: 'オレンジ' };
+export const NAME: Record<SPlayer, string> = { p1: 'ソーダ', p2: 'オレンジ', p3: 'メロン', p4: 'ピーチ' };
 export const other = (p: SPlayer): SPlayer => (p === 'p1' ? 'p2' : 'p1');
+/** Seat-order turn: the player after p among those playing */
+export const nextOf = (players: SPlayer[], p: SPlayer): SPlayer => players[(players.indexOf(p) + 1) % players.length];
+export const zeroBy = <T,>(v: T): Record<SPlayer, T> => ({ p1: v, p2: v, p3: v, p4: v });
 
 export function emptyGrid(): SGrid {
   return Array.from({ length: ROWS }, () => Array<SCell>(COLS).fill(null));
@@ -68,15 +75,53 @@ export function findLines(grid: SGrid): Partial<Record<SPlayer, [number, number]
   return found;
 }
 
-export interface TurnResult { winner: SPlayer | null; cells: [number, number][] | null; draw: boolean; note: string }
+export interface TurnResult { winner: SPlayer | null; winners: SPlayer[]; cells: [number, number][] | null; draw: boolean; note: string; full?: boolean }
 
-// Both complete at once (only possible after a blast): the thrower wins. Only the opponent: self-destruct.
-export function judge(grid: SGrid, thrower: SPlayer): TurnResult {
-  const lines = findLines(grid), opp = other(thrower);
-  const w = lines[thrower] ? thrower : lines[opp] ? opp : null;
-  if (w) {
-    const note = w !== thrower ? 'じばく！' : lines[opp] ? 'どうじに そろった → なげた人の かち' : '';
-    return { winner: w, cells: lines[w] ?? null, draw: false, note };
+/** Lengths of every straight run of p (horizontal, vertical, both diagonals; each run counted once), longest first */
+export function runLengths(grid: SGrid, p: SPlayer): number[] {
+  const out: number[] = [];
+  for (const [dr, dc] of [[0, 1], [1, 0], [1, 1], [1, -1]] as const) {
+    for (let r = 0; r < ROWS; r++) for (let c = 0; c < COLS; c++) {
+      if (grid[r][c] !== p) continue;
+      const pr = r - dr, pc = c - dc;
+      if (pr >= 0 && pr < ROWS && pc >= 0 && pc < COLS && grid[pr][pc] === p) continue;   // not the start of a run
+      let n = 0;
+      while (r + dr * n < ROWS && c + dc * n >= 0 && c + dc * n < COLS && grid[r + dr * n][c + dc * n] === p) n++;
+      out.push(n);
+    }
   }
-  return { winner: null, cells: null, draw: grid[0].every(Boolean), note: '' };
+  return out.sort((a, b) => b - a);
+}
+
+/** Full jar with 3–4 players: the longest run wins; a tie is settled by the second longest; still tied = all of them win */
+export function fullJarWinners(grid: SGrid, players: SPlayer[]): SPlayer[] {
+  const key = (p: SPlayer) => { const l = runLengths(grid, p); return [l[0] ?? 0, l[1] ?? 0]; };
+  let best: SPlayer[] = [], bk = [-1, -1];
+  for (const p of players) {
+    const k = key(p);
+    if (k[0] > bk[0] || (k[0] === bk[0] && k[1] > bk[1])) { best = [p]; bk = k; }
+    else if (k[0] === bk[0] && k[1] === bk[1]) best.push(p);
+  }
+  return best;
+}
+
+// The thrower completing wins (also when others complete at the same time, only possible after a blast).
+// Only others: self-destruct — with 3–4 players every one of them who completed wins.
+// `players` = those still in the game (a player who left keeps their gummies, but they no longer count).
+// `fullRule` = settle a full jar by the longest run: a game that started with 3–4 keeps it after someone leaves.
+export function judge(grid: SGrid, thrower: SPlayer, players: SPlayer[] = ['p1', 'p2'], fullRule = players.length > 2): TurnResult {
+  const lines = findLines(grid), others = players.filter(p => p !== thrower && lines[p]);
+  if (lines[thrower] && players.includes(thrower)) {
+    return { winner: thrower, winners: [thrower], cells: lines[thrower] ?? null, draw: false, note: others.length ? 'どうじに そろった → なげた人の かち' : '' };
+  }
+  if (others.length) {
+    const cells = others.flatMap(p => lines[p] ?? []);
+    return { winner: others[0], winners: others, cells, draw: false, note: 'じばく！' };
+  }
+  const full = grid[0].every(Boolean);
+  if (full && fullRule && players.length > 1) {
+    const ws = fullJarWinners(grid, players);
+    return { winner: ws[0], winners: ws, cells: null, draw: false, note: ws.length === 1 ? 'いっぱい！ ながさ くらべ' : 'いっぱい！ おなじ ながさ', full: true };
+  }
+  return { winner: null, winners: [], cells: null, draw: full, note: '' };
 }

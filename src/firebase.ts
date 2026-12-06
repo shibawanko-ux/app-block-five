@@ -1,6 +1,6 @@
 import { initializeApp } from 'firebase/app';
 import {
-  getDatabase, connectDatabaseEmulator, ref, push, remove, runTransaction,
+  getDatabase, connectDatabaseEmulator, ref, push, runTransaction,
   onValue, onChildAdded, onDisconnect, serverTimestamp,
 } from 'firebase/database';
 import type { OnDisconnect } from 'firebase/database';
@@ -23,20 +23,23 @@ if (import.meta.env.DEV && import.meta.env.VITE_USE_DB_EMULATOR === '1') {
   connectDatabaseEmulator(db, '127.0.0.1', 9000);
 }
 
-// ── Room data shape (v3, 2026-12-06: online uses the pull controls; v2 = drop controls) ──────────────────────────────────────────
+// ── Room data shape (v4, 2026-12-06: pull controls for 2–4; v3 = pull for 2, v2 = drop controls) ──────────────────────────────
 // rooms/{5-digit code}/
-//   meta:   { v: 3, playerCount (always 2), status, endReason?, endBy?, createdAt }
+//   meta:   { v: 4, playerCount (seats: always 4), players? (who plays, set at start), status, endReason?, endBy?, createdAt }
 //   seats:  { p1: { cid, online }, p2: ..., }
-//   events: { <push key>: RoomEvent }   — appended, never overwritten
-// Older rooms (v1 4-digit, v2 drop controls) are never joined by this version, and v3 rooms refuse older pages.
+//   events: { <push key>: RoomEvent }   — appended, never overwritten (start, grab)
+//   moves:  { <turn>: MoveRec }         — one per move number, first writer wins (shot / skip / out)
+// Older rooms (v1–v3) are never joined by this version, and v4 rooms refuse older pages.
 
 export type RoomStatus = 'waiting' | 'playing' | 'ended';
 /** gone = did not come back within 30 s / left = pressed quit / stall = turn never finished / desync = boards disagree */
 export type EndReason = 'gone' | 'left' | 'stall' | 'desync';
 
 export interface RoomMeta {
-  v: 3;
+  v: 4;
   playerCount: PlayerCount;
+  players?: Player[];
+  out?: Partial<Record<Player, 'gone' | 'left'>>;   // 3–4 players: who left (their next turn is filled with an out move; the rest play on)
   status: RoomStatus;
   endReason?: EndReason;
   endBy?: Player;
@@ -55,6 +58,7 @@ export interface RoomEvent {
   row?: number;         // settle/bomb: row
   timeout?: boolean;    // settle: true if auto-dropped
   playerCount?: PlayerCount; // start event
+  players?: Player[];   // start event: who plays, in seat order
   shot?: ShotData;      // shot: what the thrower's physics decided
   on?: boolean;         // grab: true = picked up the gummy/bomb, false = put it back without throwing
   ts?: object | number;
@@ -74,7 +78,7 @@ export interface ShotData {
   r: number;            // gummy: row it landed in / bomb: row it went off in
   core?: boolean;       // bomb: hit the gold band
   lv?: 1 | 2 | 3 | 4;   // bomb: blast level
-  grid: string;         // the board after the throw, 100 chars ('.', '1', '2'), row 0 first
+  grid: string;         // the board after the throw, rows × columns chars (100 / 110 / 120: '.', '1'–'4'), row 0 first
 }
 
 /** One id per page load. A reload is a new player (no rejoin), so memory is enough. */
@@ -95,13 +99,13 @@ export const MSG_PLAYING = 'この へやは いま あそんでいるところ�
 export const MSG_FULL = 'この へやは いっぱいだよ';
 
 /** Create a new room as host (P1). Only writes when the code is free; retries with a new code. */
-export async function createRoom(playerCount: PlayerCount = 2): Promise<string> {
+export async function createRoom(playerCount: PlayerCount = 4): Promise<string> {
   for (let i = 0; i < 5; i++) {
     const code = generateRoomCode();
     const res = await runTransaction(ref(db, `rooms/${code}`), (cur) => {
       if (cur !== null) return;            // taken: abort, try another code
       return {
-        meta: { v: 3, playerCount, status: 'waiting', createdAt: Date.now() },
+        meta: { v: 4, playerCount, status: 'waiting', createdAt: Date.now() },
         seats: { p1: { cid: CID, online: true } },
       };
     }, { applyLocally: false });
@@ -122,7 +126,7 @@ export async function joinRoom(code: string): Promise<Player> {
     // compares and re-runs with the real room if there is one.
     if (cur === null) return null;
     const meta = cur.meta as RoomMeta | undefined;
-    if (!meta || meta.v !== 3) return;                      // not a v3 room (older page or older room)
+    if (!meta || meta.v !== 4) return;                      // not a v4 room (older page or older room)
     if (meta.status === 'playing') { fail = MSG_PLAYING; return; }
     if (meta.status !== 'waiting') return;
     const seats: Seats = cur.seats ?? {};
@@ -152,8 +156,45 @@ function sendEvent(code: string, ev: Omit<RoomEvent, 'cid' | 'ts'>): Promise<voi
   return push(ref(db, `rooms/${code}/events`), { ...clean, cid: CID, ts: serverTimestamp() }).then(() => {});
 }
 
-export const emitShot = (code: string, player: Player, turn: number, shot: ShotData) =>
-  sendEvent(code, { type: 'shot', player, turn, shot });
+/**
+ * One move per move number. Whoever writes rooms/{code}/moves/{turn} first decides what happened in that move,
+ * so every screen sees the same sequence even when a reconnecting tab sends a throw late.
+ * out = that player had left: their turn is spent and they no longer count (written by any player whose turn it is not).
+ */
+export interface MoveRec {
+  type: 'shot' | 'skip' | 'out';
+  player: Player;       // whose turn it is
+  by?: Player;          // out: the seat that wrote it
+  cid: string;
+  turn: number;
+  shot?: ShotData;
+}
+
+/** Write the move for `turn` only if nobody has, and only while the game is on (a late write never brings back a
+ *  removed room or lands after the end). ok = ours is there; taken = what is there now; ended = the game is not on. */
+export async function claimMove(code: string, turn: number, mv: Omit<MoveRec, 'cid' | 'turn'>): Promise<{ ok: boolean; taken: MoveRec | null; ended: boolean }> {
+  const rec = JSON.parse(JSON.stringify({ ...mv, turn, cid: CID }));   // Firebase rejects undefined values
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const res = await runTransaction(ref(db, `rooms/${code}`), (cur: any) => {
+    if (cur === null) return null;     // the first pass may run on an empty cache: the server re-runs with the real room
+    if (!cur.meta || cur.meta.status !== 'playing') return;
+    if (cur.moves?.[turn] != null) return;
+    return { ...cur, moves: { ...(cur.moves ?? {}), [turn]: rec } };
+  }, { applyLocally: false });
+  const taken = res.snapshot.child(`moves/${turn}`).val() as MoveRec | null;
+  const ok = !!taken && taken.cid === CID && taken.type === mv.type && taken.player === mv.player;
+  const ended = !ok && res.snapshot.child('meta/status').val() !== 'playing';
+  return { ok, taken, ended };
+}
+
+/** Every move in move order, own ones included (the board skips moves it has already applied). */
+export function subscribeMoves(code: string, cb: (mv: MoveRec) => void): () => void {
+  return onChildAdded(ref(db, `rooms/${code}/moves`), snap => {
+    const v = snap.val() as MoveRec | null;
+    if (v && typeof v === 'object' && snap.key === String(v.turn)) cb(v);
+  });
+}
+
 export const emitGrab = (code: string, player: Player, turn: number, on: boolean) =>
   sendEvent(code, { type: 'grab', player, turn, on });
 export const emitDrop = (code: string, player: Player, turn: number, x: number) =>
@@ -166,22 +207,26 @@ export const emitSkip = (code: string, player: Player, turn: number) =>
   sendEvent(code, { type: 'skip', player, turn });
 
 /** Host only: flip the room to playing and post the start event in one transaction —
- *  only while it is still waiting and every seat is filled and online. Resolves true if it started. */
-export async function startGame(code: string, playerCount: PlayerCount): Promise<boolean> {
+ *  only while it is still waiting, the host is online and at least 2 seats are online.
+ *  The players are the seats online at that moment, in seat order. Resolves them if it started (null if not). */
+export async function startGame(code: string): Promise<Player[] | null> {
   const key = push(ref(db, `rooms/${code}/events`)).key!;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const res = await runTransaction(ref(db, `rooms/${code}`), (cur: any) => {
     if (cur === null) return null;
     if (!cur.meta || cur.meta.status !== 'waiting') return;
     const seats: Seats = cur.seats ?? {};
-    if (!rolesFor(playerCount).every(p => seats[p]?.online)) return;
+    if (seats.p1?.cid !== CID) return;
+    const players = rolesFor(cur.meta.playerCount).filter(p => seats[p]?.online);
+    if (players.length < 2 || players[0] !== 'p1') return;
     return {
       ...cur,
-      meta: { ...cur.meta, status: 'playing' },
-      events: { ...(cur.events ?? {}), [key]: { type: 'start', player: 'p1', cid: CID, turn: 0, playerCount, ts: Date.now() } },
+      meta: { ...cur.meta, status: 'playing', players },
+      events: { ...(cur.events ?? {}), [key]: { type: 'start', player: 'p1', cid: CID, turn: 0, playerCount: players.length, players, ts: Date.now() } },
     };
   }, { applyLocally: false });
-  return res.committed && res.snapshot.child('meta/status').val() === 'playing' && res.snapshot.child(`events/${key}`).exists();
+  const ok = res.committed && res.snapshot.child('meta/status').val() === 'playing' && res.snapshot.child(`events/${key}`).exists();
+  return ok ? (res.snapshot.child('meta/players').val() as Player[]) : null;
 }
 
 /** Every event in order, including the ones sent while this tab was offline. */
@@ -219,6 +264,39 @@ export function endGame(code: string, reason: EndReason, by: Player): Promise<vo
     if (cur.status !== 'playing') return;
     return { ...cur, status: 'ended', endReason: reason, endBy: by };
   }, { applyLocally: false }).then(() => {});
+}
+
+/** 3–4 players: record once that `who` left (gone = still offline after the grace / left = pressed quit).
+ *  Only a flag: the move is spent when their turn comes (see claimMove), so every screen skips it at the same move.
+ *  When only one player would be left, the game ends instead (endReason = why the last other one left).
+ *  Resolves true if this call recorded it (false: already recorded, came back, or the game is over). */
+export async function setOut(code: string, who: Player, by: Player, reason: 'gone' | 'left'): Promise<boolean> {
+  let mine = false;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const res = await runTransaction(ref(db, `rooms/${code}`), (cur: any) => {
+    mine = false;
+    if (cur === null) return null;
+    const next = withOut(cur, who, by, reason);
+    if (!next) return;
+    mine = true;
+    return next;
+  }, { applyLocally: false });
+  return res.committed && mine && res.snapshot.child(`meta/out/${who}`).val() === reason;
+}
+
+/** The room with `who` marked out, or null if that is not allowed now. */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function withOut(cur: any, who: Player, by: Player, reason: 'gone' | 'left'): any {
+  const meta = cur.meta as RoomMeta | undefined;
+  if (!meta || meta.status !== 'playing' || !meta.players || meta.players.length < 3) return null;
+  if (!meta.players.includes(who) || !meta.players.includes(by) || meta.out?.[who] || meta.out?.[by]) return null;
+  if (cur.seats?.[by]?.cid !== CID) return null;
+  if (reason === 'left' && by !== who) return null;               // only the player themself quits
+  if (reason === 'gone' && cur.seats?.[who]?.online) return null;  // came back meanwhile
+  const out = { ...(meta.out ?? {}), [who]: reason };
+  const left = meta.players.filter(p => !out[p]);
+  const nextMeta = left.length <= 1 ? { ...meta, out, status: 'ended', endReason: reason, endBy: who } : { ...meta, out };
+  return { ...cur, meta: nextMeta };
 }
 
 // ── Presence ─────────────────────────────────────────────────────────────────
@@ -345,31 +423,34 @@ export function startPresence(
   };
 }
 
-/** Leave the room. Host: remove the room. Guest: free the seat while waiting, end the game while playing. */
-/** 'result' = this tab is showing a win/draw; 'over' = this tab is showing an end message. */
+/** Leave the room, deciding from the room as it is on the server:
+ *  - 3–4 players playing: this player is out, the others play on (the host too: the room stays)
+ *  - 2 players playing: the host removes the room, a guest ends the game
+ *  - waiting: the host removes the room, a guest frees the seat
+ *  - ended: the host of a 2-player room removes it; otherwise it stays
+ *  'result' = this tab is showing a win/draw: the room stays, so a player still catching up can see the deciding move. */
 export async function leaveRoom(code: string, player: Player, status: RoomStatus | 'over' | 'result'): Promise<void> {
-  // After a win/draw the room stays, so a player still catching up (e.g. reconnecting) can see the deciding move
   if (status === 'result') return;
-  if (player === 'p1') {
-    await remove(ref(db, `rooms/${code}`));
-    return;
-  }
-  if (status === 'waiting') {
-    // Free the seat only while still waiting; if the game has just started, end it instead
-    let started = false;
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    await runTransaction(ref(db, `rooms/${code}`), (cur: any) => {
-      started = false;
-      if (cur === null) return null;
-      if (!cur.meta) return;
-      if (cur.meta.status === 'playing') { started = true; return; }
-      if (cur.meta.status !== 'waiting' || cur.seats?.[player]?.cid !== CID) return;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  await runTransaction(ref(db, `rooms/${code}`), (cur: any) => {
+    if (cur === null) return null;
+    const meta = cur.meta as RoomMeta | undefined;
+    if (!meta) return;
+    const multi = !!meta.players && meta.players.length > 2;
+    if (meta.status === 'playing') {
+      if (multi) return withOut(cur, player, player, 'left') ?? undefined;
+      if (player === 'p1') return null;                                       // remove the room
+      if (cur.seats?.[player]?.cid !== CID || (meta.players && !meta.players.includes(player))) return;
+      return { ...cur, meta: { ...meta, status: 'ended', endReason: 'left', endBy: player } };
+    }
+    if (meta.status === 'waiting') {
+      if (player === 'p1') return cur.seats?.p1?.cid === CID ? null : undefined;
+      if (cur.seats?.[player]?.cid !== CID) return;
       const seats = { ...cur.seats };
       delete seats[player];
       return { ...cur, seats };
-    }, { applyLocally: false });
-    if (started) await endGame(code, 'left', player);
-  } else if (status === 'playing') {
-    await endGame(code, 'left', player);
-  }
+    }
+    if (player === 'p1' && !multi && cur.seats?.p1?.cid === CID) return null;   // ended 2-player room
+    return;
+  }, { applyLocally: false });
 }

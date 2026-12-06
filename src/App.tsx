@@ -4,20 +4,20 @@ import type { Board, GameMode, GameStatus, Player, PlayerCount, WinResult } from
 import { CELL as BASE_CELL, DEFAULT_CONFIG, PREVIEW_ROWS, colsForPlayerCount } from './types';
 import { checkWin, createBoard, isDraw } from './gameLogic';
 import { getCpuMove } from './cpuPlayer';
-import SlingGame from './sling/SlingGame';
+import SlingGame, { PlayerChip } from './sling/SlingGame';
 import type { SlingEngine, RemoteEv } from './sling/engine';
-import type { SPlayer } from './sling/rules';
+import { NAME as SLING_NAME, type SPlayer } from './sling/rules';
 import MuteButton from './sling/MuteButton';
 import SoundTest from './sling/SoundTest';
 import { starPath, starPoints } from './sling/draw';
 import { setMusic } from './sling/sound';
 import { COLORS as THEME, FONTS } from './theme';
 import {
-  createRoom, joinRoom, emitDrop, emitSettle, emitBomb, emitSkip, emitShot, emitGrab, startGame as startOnlineGame, endGame, leaveRoom,
-  subscribeEvents, subscribeMeta, subscribeSeats, startPresence, rolesFor, getCid,
+  createRoom, joinRoom, emitDrop, emitSettle, emitBomb, emitSkip, emitGrab, startGame as startOnlineGame, endGame, leaveRoom,
+  subscribeEvents, subscribeMeta, subscribeSeats, startPresence, rolesFor, getCid, setOut, claimMove, subscribeMoves,
   MSG_NOT_FOUND, MSG_PLAYING, MSG_FULL,
 } from './firebase';
-import type { RoomEvent, RoomMeta, RoomStatus, Seats, Presence } from './firebase';
+import type { RoomEvent, RoomMeta, RoomStatus, Seats, Presence, MoveRec, ShotData } from './firebase';
 
 const { Engine, Bodies, Body, Composite, Events } = Matter;
 
@@ -656,7 +656,12 @@ export default function App() {
     seatsLoaded: boolean;
     started: boolean;          // host: the start was sent
     over: boolean;             // the end overlay is shown; ignore everything after
-  }>({ roomCode: '', myRole: 'p1', playerCount: 2, roomStatus: 'waiting', unsubs: [], presence: null, seats: {}, seatsLoaded: false, started: false, over: false });
+    players: Player[];         // who plays (set at start, seat order)
+    out: Partial<Record<Player, string>>;   // 3–4 players: who left (from meta)
+    goneAsked: Partial<Record<Player, boolean>>;  // this tab already tried to record them as gone (cleared when they come back)
+    outClaimTurn: number;      // the move this tab last tried to fill with an out (once per move)
+    pendingMoves: MoveRec[];   // moves that arrived before the seats / players were known
+  }>({ roomCode: '', myRole: 'p1', playerCount: 2, roomStatus: 'waiting', unsubs: [], presence: null, seats: {}, seatsLoaded: false, started: false, over: false, players: [], out: {}, goneAsked: {}, outClaimTurn: -1, pendingMoves: [] });
   // Online sync: move number, received moves waiting for an animation to finish, liveness
   const turnNoRef = useRef(0);
   const remoteQueueRef = useRef<RoomEvent[]>([]);
@@ -695,6 +700,7 @@ export default function App() {
 
   // ── Online UI state ────────────────────────────────────────────────────────
   const [connectedCount, setConnectedCount] = useState(1);
+  const [onlineSeats, setOnlineSeats] = useState<Player[]>([]);
   const [waitingForStart, setWaitingForStart] = useState(false);
   const [canvasCols, setCanvasCols] = useState(CFG.cols);
   const dpr = typeof window === 'undefined' ? 1 : Math.min(window.devicePixelRatio || 1, 3);
@@ -706,6 +712,7 @@ export default function App() {
   const [onlineError, setOnlineError] = useState('');
   const [isConnecting, setIsConnecting] = useState(false);
   const [disconnectMsg, setDisconnectMsg] = useState('');
+  const [onlineVoided, setOnlineVoided] = useState(false);   // this screen's own last result did not count
   const [codeCopied, setCodeCopied] = useState(false);
   const [autoDropMsg, setAutoDropMsg] = useState(false);
   // Player who is one more timeout away from losing (shown as a warning on their turn)
@@ -1305,6 +1312,7 @@ export default function App() {
     if (ev.type === 'start' && ev.playerCount != null) {
       if (uiRef.current.status === 'playing') return;
       if (ev.player !== 'p1' || !fromSeat(ev)) return;   // only the host's own tab starts the game
+      if (!takePlayers(ev.players)) return;
       openSlingOnline();
       return;
     }
@@ -1493,6 +1501,7 @@ export default function App() {
   };
 
   const MSG_SELF_LOST = 'つながらなくて おしまいになったよ';
+  const MSG_LAST_ONE = 'ひとりに なったよ\nかちまけ なしだよ';
 
   const onlineDesyncRef = useRef<() => void>(() => {});
   onlineDesyncRef.current = () => {
@@ -1508,6 +1517,8 @@ export default function App() {
     const me = onlineRef.current.myRole;
     if (!meta.endBy || meta.endBy === me) return MSG_SELF_LOST;
     const name = playerLabel(meta.endBy);
+    // 3–4 players: the others already left one by one, so this screen is the last one in the room
+    if ((meta.players?.length ?? 0) > 2 && (meta.endReason === 'gone' || meta.endReason === 'left')) return MSG_LAST_ONE;
     if (meta.endReason === 'gone') return `${name}が もどってこなかったよ。また あそぼうね`;
     if (meta.endReason === 'left') return `${name}が ゲームを やめたよ`;
     if (meta.endReason === 'stall') return `${name}の ばんが すすまなかったので おしまい`;
@@ -1526,9 +1537,17 @@ export default function App() {
     }
     o.playerCount = meta.playerCount;
     o.roomStatus = meta.status;
+    if (meta.status === 'playing' && !takePlayers(meta.players)) return;
+    o.out = meta.out ?? {};
+    // the others recorded this tab as gone (it was away too long): it is out of the game
+    if (o.out[o.myRole] && meta.status === 'playing' && !isResultShown()) { endOnline(MSG_SELF_LOST); return; }
     o.presence?.setStatus(meta.status);
-    // Host: the start committed even if our own transaction call failed (e.g. dropped before the reply)
-    if (meta.status === 'playing' && o.myRole === 'p1') hostOpenBoardRef.current();
+    // The game has started: open the board from meta too (the host's start call may have failed after committing,
+    // and a guest's start event may have arrived before the seats were known)
+    if (meta.status === 'playing') {
+      if (o.myRole === 'p1') hostOpenBoardRef.current(); else openSlingOnline();
+      flushMoves();
+    }
     if (meta.status === 'ended') {
       if (isResultShown()) { o.presence?.stop(); return; }
       endOnline(endMessage(meta));
@@ -1543,26 +1562,36 @@ export default function App() {
     if (o.over || !o.roomCode) return;
     const roles = rolesFor(o.playerCount);
     setConnectedCount(roles.filter(p => seats[p]?.online).length);
+    setOnlineSeats(roles.filter(p => seats[p]?.online));
+    flushMoves();
     // Our seat now belongs to another tab (taken while we were away): we are out
     const mySeat = seats[o.myRole];
     if (mySeat && mySeat.cid !== getCid() && !isResultShown()) {
       endOnline(uiRef.current.status === 'waiting' ? MSG_FULL : MSG_SELF_LOST);
       return;
     }
-    // Host: start once every seat is filled and online
-    if (o.myRole === 'p1' && o.roomStatus === 'waiting' && !o.started && roles.every(p => seats[p]?.online)) {
-      o.started = true;
-      const code = o.roomCode;
-      const pc = o.playerCount;
-      // The start is a transaction (still waiting, every seat online); open the board only once it commits
-      const retry = () => {
-        const cur = onlineRef.current;
-        if (cur.roomCode !== code || cur.over || cur.roomStatus !== 'waiting') return;
-        cur.started = false;
-        setTimeout(() => { if (onlineRef.current.roomCode === code) onSeatsRef.current(onlineRef.current.seats); }, 500);
-      };
-      startOnlineGame(code, pc).then(ok => { if (ok) hostOpenBoardRef.current(); else retry(); }, retry);
-    }
+  };
+
+  /** Host: 「はじめる」 — start with everyone online now (2–4). The start is a transaction; the board opens once it commits. */
+  const hostStart = () => {
+    const o = onlineRef.current;
+    if (o.myRole !== 'p1' || o.roomStatus !== 'waiting' || o.started || o.over || !o.roomCode) return;
+    o.started = true;
+    const code = o.roomCode;
+    const undo = () => { const cur = onlineRef.current; if (cur.roomCode === code && cur.roomStatus === 'waiting') cur.started = false; };
+    startOnlineGame(code).then(players => { if (players && takePlayers(players)) hostOpenBoardRef.current(); else undo(); }, undo);
+  };
+
+  /** Keep the players of this game (from the start event or meta). False = not a valid list, or this tab is not in it. */
+  const takePlayers = (list: unknown): boolean => {
+    const o = onlineRef.current;
+    if (o.players.length) return o.players.includes(o.myRole);
+    const ok = Array.isArray(list) && list.length >= 2 && list.length <= 4 && list[0] === 'p1'
+      && list.every((p, i) => ['p1', 'p2', 'p3', 'p4'].includes(p) && list.indexOf(p) === i);
+    if (!ok) return false;
+    o.players = list as Player[];
+    if (!o.players.includes(o.myRole)) { endOnline(MSG_PLAYING); return false; }   // started without this seat
+    return true;
   };
 
   /** Host: open the board once the start has committed (idempotent). */
@@ -1577,7 +1606,7 @@ export default function App() {
   /** Both sides: the game has started — show the pull screen (idempotent). */
   const openSlingOnline = () => {
     const o = onlineRef.current;
-    if (o.over || !o.roomCode || slingOnlineRef.current) return;
+    if (o.over || !o.roomCode || slingOnlineRef.current || o.players.length < 2) return;
     clearPhysics();
     clearTurnTimer();
     turnNoRef.current = 0;
@@ -1599,12 +1628,67 @@ export default function App() {
     const seat = onlineRef.current.seats[ev.player];
     return !!seat && seat.cid === ev.cid;
   };
-  const toSling = (ev: RoomEvent) => {
-    if ((ev.player !== 'p1' && ev.player !== 'p2') || !fromSeat(ev)) return;
-    if (ev.type !== 'grab') lastProgressRef.current = Date.now();
-    const rev: RemoteEv = { type: ev.type as RemoteEv['type'], player: ev.player, turn: ev.turn, shot: ev.shot, on: ev.on };
+  /** grab: the player of this turn picked up / put back the gummy (only a picture; moves come through toSlingMove) */
+  const toSlingGrab = (ev: RoomEvent) => {
+    const o = onlineRef.current;
+    if (!o.players.includes(ev.player) || !fromSeat(ev)) return;
+    const rev: RemoteEv = { type: 'grab', player: ev.player as SPlayer, turn: ev.turn, on: ev.on };
     slingLogRef.current.push(rev);
     slingEngRef.current?.enqueueRemote(rev);
+  };
+  /** One move per move number (see claimMove): shot / skip by the player of that turn, out by another seated player */
+  const toSlingMove = (mv: MoveRec) => {
+    const o = onlineRef.current;
+    if (!o.seatsLoaded || !o.players.length) { o.pendingMoves.push(mv); return; }   // checked once the seats and players are known
+    if (!o.players.includes(mv.player) || !['shot', 'skip', 'out'].includes(mv.type)) return;
+    const writer = mv.type === 'out' ? mv.by : mv.player;
+    const seat = writer ? o.seats[writer] : undefined;
+    if (!writer || !o.players.includes(writer) || !seat || seat.cid !== mv.cid) return;
+    if (mv.type === 'out' && writer === mv.player) return;
+    // an out only counts for a player recorded as left in meta (meta may arrive a moment later: keep it until then)
+    if (mv.type === 'out' && !o.out[mv.player]) { o.pendingMoves.push(mv); return; }
+    // the others spent this tab's own turn: it had been recorded as gone (meta ends this screen too)
+    if (mv.type === 'out' && mv.player === o.myRole) { voidOwnResult(); return; }
+    lastProgressRef.current = Date.now();
+    const rev: RemoteEv = { type: mv.type, player: mv.player as SPlayer, turn: mv.turn, shot: mv.shot };
+    slingLogRef.current.push(rev);
+    slingEngRef.current?.enqueueRemote(rev);
+  };
+  const flushMoves = () => {
+    const o = onlineRef.current;
+    if (!o.seatsLoaded || !o.players.length || !o.pendingMoves.length) return;
+    const list = o.pendingMoves;
+    o.pendingMoves = [];
+    list.forEach(toSlingMove);
+  };
+  /** This screen's own result never counted (its move was spent by the others, or the game ended first): show the end instead. */
+  const voidOwnResult = () => {
+    if (onlineRef.current.over) return;
+    setOnlineVoided(true);
+    endOnline(MSG_SELF_LOST);
+  };
+  /** This tab's own throw or time-up: written only if the move is still free and the game is on.
+   *  A dropped connection fails the write without saying whether it landed: try again (our own record counts as done).
+   *  If someone filled the move first (this player had been recorded as gone) or the game ended, this screen is out. */
+  const sendMove = (turn: number, player: SPlayer, type: 'shot' | 'skip', shot?: ShotData) => {
+    const o = onlineRef.current;
+    if (!o.roomCode || o.over) return;
+    const code = o.roomCode;
+    lastProgressRef.current = Date.now();
+    const attempt = (n: number) => {
+      claimMove(code, turn, { type, player, shot }).then(r => {
+        const cur = onlineRef.current;
+        if (cur.roomCode !== code || r.ok) return;
+        if (r.ended || (r.taken?.type === 'out' && r.taken.player === player)) { voidOwnResult(); return; }
+        if (!cur.over) onlineDesyncRef.current();
+      }, () => {
+        const cur = onlineRef.current;
+        if (cur.roomCode !== code) return;
+        if (n < 40) setTimeout(() => attempt(n + 1), Math.min(3000, 500 * (n + 1)));   // about 2 minutes in all
+        else if (!cur.over) onlineDesyncRef.current();
+      });
+    };
+    attempt(0);
   };
 
   const onConnRef = useRef<(connected: boolean) => void>(() => {});
@@ -1628,6 +1712,11 @@ export default function App() {
     o.over = false;
     o.seats = {};
     o.seatsLoaded = false;
+    o.players = [];
+    o.out = {};
+    o.goneAsked = {};
+    o.outClaimTurn = -1;
+    o.pendingMoves = [];
     remoteQueueRef.current = [];
     slingLogRef.current = [];
     offlineSinceRef.current = {};
@@ -1636,10 +1725,11 @@ export default function App() {
     o.unsubs.push(subscribeMeta(code, m => onMetaRef.current(m)));
     o.unsubs.push(subscribeSeats(code, s => onSeatsRef.current(s)));
     o.unsubs.push(subscribeEvents(code, ev => {
-      if (ev.type === 'shot' || ev.type === 'skip' || ev.type === 'grab') { toSling(ev); return; }
-      if (ev.type !== 'start') return;   // v3 rooms carry no drop-control moves
+      if (ev.type === 'grab') { toSlingGrab(ev); return; }
+      if (ev.type !== 'start') return;   // throws are moves (subscribeMoves); v4 rooms carry no drop-control moves
       enqueueRemote(ev); drainRemoteRef.current();
     }));
+    o.unsubs.push(subscribeMoves(code, mv => toSlingMove(mv)));
     o.presence = startPresence(code, role, 'waiting', c => onConnRef.current(c), () => {
       // our seat was taken while we were away (waiting) or is gone (playing)
       if (onlineRef.current.roomCode !== code) return;
@@ -1674,22 +1764,49 @@ export default function App() {
     }
     if (!o.seatsLoaded) return;
 
+    // 3–4 players: the player whose turn it is has left (recorded in meta) — spend their move with an out.
+    // Any screen may write it; only the first write counts, and it lands in their own move, so every screen agrees.
+    if (gameOn && eng && o.players.length > 2) {
+      const p = eng.current as Player;
+      if (p !== o.myRole && o.out[p] && !eng.isOut(eng.current) && eng.state === 'idle' && eng.pendingRemote() === 0 && o.outClaimTurn !== eng.turnNo) {
+        const turn = eng.turnNo, code = o.roomCode;
+        o.outClaimTurn = turn;
+        claimMove(code, turn, { type: 'out', player: p, by: o.myRole }).catch(() => {
+          const cur = onlineRef.current;
+          if (cur.roomCode === code && cur.outClaimTurn === turn) cur.outClaimTurn = -1;   // try again on the next tick
+        });
+      }
+    }
+
     // While waiting, only the host matters (guest seats come and go)
-    const watched: Player[] = gameOn ? rolesFor(o.playerCount).filter(p => p !== o.myRole) : ['p1'];
+    const watched: Player[] = gameOn ? o.players.filter(p => p !== o.myRole && !o.out[p]) : ['p1'];
     let gone: Player | null = null;
-    for (const p of rolesFor(o.playerCount)) {
+    for (const p of rolesFor(4)) {
       const seat = o.seats[p];
       if (watched.includes(p) && (!seat || !seat.online)) {
         offlineSinceRef.current[p] ??= now;
         if (!gone) gone = p;
       } else {
         delete offlineSinceRef.current[p];
+        delete o.goneAsked[p];   // back (or not watched): may be recorded again if they drop later
       }
     }
     if (gone) {
       lastProgressRef.current = now;
       const name = playerLabel(gone);
       const left = Math.ceil(RECONNECT_GRACE_SEC - (now - offlineSinceRef.current[gone]!) / 1000);
+      if (left <= 0 && gameOn && o.players.length > 2) {
+        // 3–4 players: the game goes on without them (once recorded, their next turn is spent with an out move)
+        if (!o.goneAsked[gone]) {
+          o.goneAsked[gone] = true;
+          const who = gone;
+          // false = not recorded (back meanwhile, or already recorded): look again on the next tick
+          setOut(o.roomCode, who, o.myRole, 'gone').then(ok => { if (!ok) onlineRef.current.goneAsked[who] = false; },
+            () => { onlineRef.current.goneAsked[who] = false; });
+        }
+        setNetBanner(null);
+        return;
+      }
       if (left <= 0) {
         if (gameOn) endGame(o.roomCode, 'gone', gone).catch(() => {});
         endOnline(`${name}が もどってこなかったよ。また あそぼうね`);
@@ -1703,6 +1820,7 @@ export default function App() {
     setNetBanner(null);
 
     if (gameOn && curP !== o.myRole) {
+      // (also for a player who left: their move should be spent with an out within moments; if nothing moves, end)
       // their throw is still being shown, or arrived but this tab is in the background: they are not stalled
       if (explodeAnimRef.current || document.hidden || (eng && (eng.state !== 'idle' || eng.pendingRemote() > 0))) lastProgressRef.current = now;
       else if (now - lastProgressRef.current > STALL_MS) {
@@ -1724,9 +1842,9 @@ export default function App() {
     joiningRef.current = true;
     setIsConnecting(true);
     setOnlineError('');
-    setConnectedCount(1);
+    setConnectedCount(1); setOnlineSeats([]);
     try {
-      const playerCount: PlayerCount = 2;   // the pull controls are for two
+      const playerCount: PlayerCount = 4;   // up to 4 seats; the host starts with whoever is there (2–4)
       const code = await createRoom(playerCount);
       setCreatedCode(code);
       clearPhysics();
@@ -1760,7 +1878,7 @@ export default function App() {
       setWaitingForStart(true);
       clearPhysics();
       patchUi({ status: 'waiting', mode: 'online', currentPlayer: 'p1', winner: null, winResult: null });
-      watchRoom(code, myRole, 2);   // the real player count arrives with meta
+      watchRoom(code, myRole, 4);
     } catch (e) {
       const m = e instanceof Error ? e.message : '';
       setOnlineError([MSG_NOT_FOUND, MSG_PLAYING, MSG_FULL].includes(m) ? m : 'エラーが発生しました');
@@ -1781,13 +1899,19 @@ export default function App() {
       const code = o.roomCode;
       const role = o.myRole;
       const st: RoomStatus | 'over' | 'result' = isResultShown() && !o.over ? 'result' : o.over ? 'over' : o.roomStatus;
-      // Cancel the disconnect hook first, so a removed room never comes back
+      // Cancel the disconnect hook first, so a removed room never comes back.
+      // leaveRoom decides from the room on the server (3–4 players: only this player leaves; the room stays)
       const doLeave = () => { leaveRoom(code, role, st).catch(() => {}); };
       if (presence) presence.stop().then(doLeave, doLeave); else doLeave();
       o.roomCode = '';
     }
     o.over = false;
     o.started = false;
+    o.players = [];
+    o.out = {};
+    o.goneAsked = {};
+    o.outClaimTurn = -1;
+    o.pendingMoves = [];
     slingOnlineRef.current = null;
     slingEngRef.current = null;
     slingLogRef.current = [];
@@ -1800,8 +1924,9 @@ export default function App() {
     setRoomCodeInput('');
     setOnlineError('');
     setDisconnectMsg('');
+    setOnlineVoided(false);
     setWaitingForStart(false);
-    setConnectedCount(1);
+    setConnectedCount(1); setOnlineSeats([]);
     setOnlineScreen('menu');
   };
 
@@ -1818,8 +1943,8 @@ export default function App() {
   const playerLabel = (p: Player) => {
     if (p === 'p1') return 'ソーダ';
     if (p === 'p2') return ui.mode === 'cpu' ? 'CPU' : 'オレンジ';
-    if (p === 'p3') return 'Player 3';
-    return 'Player 4';
+    if (p === 'p3') return SLING_NAME.p3;
+    return SLING_NAME.p4;
   };
 
   const statusColor = () => {
@@ -1828,6 +1953,29 @@ export default function App() {
     if (ui.status === 'draw') return THEME.accent;
     return COLOR[ui.currentPlayer];
   };
+
+  // Online waiting screen (host and guests): 2×2 seat cards and how many have come (DESIGN.md §4)
+  const lobbySeats = () => (<>
+                {/* 2×2 seat cards: chip + name ("あなた" on this screen's seat); empty seats are just a dashed frame */}
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10, width: 'min(300px, 80vw)', margin: '14px auto 0' }}>
+                  {(['p1', 'p2', 'p3', 'p4'] as SPlayer[]).map(p => onlineSeats.includes(p)
+                    ? <div key={p} className="seat-in" style={{
+                        height: 'clamp(80px, 11vh, 92px)', borderRadius: 16, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: 3,
+                        fontFamily: FONTS.heading, fontSize: 13, lineHeight: 1.2, color: '#FFF6EC',
+                        background: THEME[p].base + '2E', boxShadow: `inset 0 0 0 2px ${THEME[p].base}99`,
+                      }}>
+                        <PlayerChip player={p} size={34} />
+                        <span>{playerLabel(p)}</span>
+                        {p === onlineRef.current.myRole && <small style={{ fontWeight: 800, fontSize: 11, color: THEME.soft }}>あなた</small>}
+                      </div>
+                    : <div key={p} aria-label="あき" style={{ height: 'clamp(80px, 11vh, 92px)', borderRadius: 16, border: '2px dashed rgba(234,217,255,0.35)', boxSizing: 'border-box' }} />)}
+                </div>
+                <p style={{ color: THEME.soft, fontSize: 15, fontWeight: 700, marginTop: 12, lineHeight: 1.5 }}>
+                  {connectedCount <= 1 ? <>あと 1にんで<br />はじめられるよ</>
+                    : connectedCount >= 4 ? <>4にん そろったよ<br />これで まんいん</>
+                    : <>{connectedCount}にん そろったよ<br />4にんまで いいよ</>}
+                </p>
+  </>);
 
   const statusText = () => {
     if (ui.mode === 'online' && disconnectMsg) return '';   // the end message speaks instead
@@ -1949,17 +2097,17 @@ export default function App() {
         {/* ── Guest waiting for host overlay ──────────────────────────────── */}
         {waitingForStart && (
           <div style={{
-            position: 'absolute', inset: 0, borderRadius: 14,
-            background: hexToRgba(THEME.bg, 0.94),
-            display: 'flex', flexDirection: 'column',
-            alignItems: 'center', justifyContent: 'center', gap: 24,
+            position: 'fixed', inset: 0, zIndex: 30, overflowY: 'auto',
+            background: `radial-gradient(120% 70% at 50% 0%, ${THEME.bgTop} 0%, ${THEME.bg} 60%)`,
+            display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: 16, padding: '56px 16px 24px', textAlign: 'center',
           }}>
-            <div style={{ color: '#36C2F0', fontSize: 18, fontWeight: 700, fontFamily: FONTS.heading, textAlign: 'center', padding: '0 16px' }}>
-              ソーダが はじめるのを まってるよ
+            <div>{lobbySeats()}</div>
+            <div style={{ color: THEME.p1.base, fontSize: 16, fontFamily: FONTS.heading, lineBreak: 'strict', wordBreak: 'keep-all', overflowWrap: 'anywhere' }}>
+              {playerLabel('p1')}が はじめるのを まってるよ
             </div>
             <button
               onClick={() => { leaveOnlineRoom(); patchUi({ status: 'idle', mode: 'online' }); }}
-              style={{ padding: '10px 28px', borderRadius: 10, border: 'none', background: 'rgba(255,255,255,0.2)', color: '#fff', fontSize: 14, cursor: 'pointer', fontFamily: 'inherit' }}
+              style={{ padding: '10px 28px', minHeight: 44, borderRadius: 12, border: `2px solid ${THEME.glass}`, background: 'transparent', color: THEME.text, fontSize: 14, cursor: 'pointer', fontFamily: FONTS.heading }}
             >
               もどる
             </button>
@@ -2147,13 +2295,15 @@ export default function App() {
             {/* ── Waiting for players (host) ── */}
             {ui.status === 'waiting' && (<>
               <div style={{ textAlign: 'center' }}>
-                <div style={{ fontSize: 40, marginBottom: 8 }}>⏳</div>
-                <div style={{ fontSize: 18, fontWeight: 700, color: '#FFF6EC', letterSpacing: 2 }}>
-                  みんなを待っています
+                <div style={{ fontSize: 20, color: '#FFF6EC', fontFamily: FONTS.heading, letterSpacing: 1 }}>
+                  ともだちを まってるよ
                 </div>
-                <p style={{ color: '#FFE14D', fontSize: 16, fontWeight: 700, marginTop: 10 }}>
-                  {connectedCount} / 2 人参加済み
-                </p>
+                {lobbySeats()}
+                {onlineRef.current.myRole === 'p1' && <button id="hostStartBtn" onClick={hostStart} disabled={connectedCount < 2} style={{
+                  marginTop: 14, padding: '12px 28px', borderRadius: 16, border: 0, fontFamily: FONTS.heading, fontSize: 16,
+                  background: connectedCount >= 2 ? THEME.accent : 'rgba(255,255,255,0.12)', color: connectedCount >= 2 ? THEME.bgTop : THEME.muted,
+                  cursor: connectedCount >= 2 ? 'pointer' : 'default',
+                }}>はじめる</button>}
                 <p style={{ color: '#BFAED6', fontSize: 12, marginTop: 4 }}>
                   このコードを友だちに教えてね
                 </p>
@@ -2162,9 +2312,9 @@ export default function App() {
                 display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 12,
               }}>
                 <div style={{
-                  fontSize: 52, fontWeight: 900, letterSpacing: 16,
+                  fontSize: 'min(52px, 11vw)', fontWeight: 900, letterSpacing: 'min(16px, 3vw)',
                   color: '#FFE14D', fontFamily: 'monospace',
-                  background: 'rgba(255,225,77,0.08)', padding: '16px 32px', borderRadius: 14,
+                  background: 'rgba(255,225,77,0.08)', padding: '16px min(32px, 6vw)', borderRadius: 14,
                   border: '2px solid rgba(255,225,77,0.3)',
                 }}>
                   {createdCode}
@@ -2290,13 +2440,15 @@ export default function App() {
       {slingOnline && (
         <SlingGame key="online" onMenu={resetGame} online={{
           me: slingOnline,
+          players: onlineRef.current.players as SPlayer[],
           banner: netBanner,
           endMsg: disconnectMsg,
+          voided: onlineVoided,
           onEngine: onSlingEngine,
           // a refused write would leave the two screens on different moves: end the game instead
           // nothing is sent once the room is left or the game has ended (the screen may still be closing)
-          onShot: (turn, player, shot) => { const o = onlineRef.current; if (!o.roomCode || o.over) return; lastProgressRef.current = Date.now(); emitShot(o.roomCode, player, turn, shot).catch(() => onlineDesyncRef.current()); },
-          onSkip: (turn, player) => { const o = onlineRef.current; if (!o.roomCode || o.over) return; lastProgressRef.current = Date.now(); emitSkip(o.roomCode, player, turn).catch(() => onlineDesyncRef.current()); },
+          onShot: (turn, player, shot) => sendMove(turn, player, 'shot', shot),
+          onSkip: (turn, player) => sendMove(turn, player, 'skip'),
           onGrab: (turn, player, on) => { const o = onlineRef.current; if (!o.roomCode || o.over) return; emitGrab(o.roomCode, player, turn, on).catch(() => {}); },
           onDesync: () => onlineDesyncRef.current(),
         }} />

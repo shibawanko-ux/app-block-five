@@ -4,7 +4,7 @@
 import Matter from 'matter-js';
 import { COLORS } from '../theme';
 import {
-  ARM_LEN, BOMB_EVERY, COLS, LEVEL_NAME, NAME, ROWS, WIN_LEN, blastCells, compact, emptyGrid, judge, levelFromImpact, other, topEmpty,
+  ARM_LEN, BOMB_EVERY, COLS, LEVEL_NAME, setCols, NAME, ROWS, WIN_LEN, blastCells, compact, emptyGrid, judge, levelFromImpact, nextOf, topEmpty, zeroBy, colsFor,
   type BlastLevel, type SGrid, type SPlayer,
 } from './rules';
 import { TONE, bombShape, easeIn, easeOut, gummy, rr } from './draw';
@@ -17,11 +17,20 @@ const { Engine, Bodies, Body, Composite, Events } = Matter;
 // ── Layout (canvas units; the canvas is scaled by CSS) ──────────────
 export const CELL = 34;
 const TOP = 30;
-export const W = COLS * CELL;
 const GY = TOP, BOARD_H = ROWS * CELL, PAD_Y = GY + BOARD_H, PAD_H = 100;
 export const H = PAD_Y + PAD_H;
-const HOME = { x: W / 2, y: PAD_Y + 42 };
-const MAX_PULL = 110, BOMB_R_NEAR = CELL * 0.75, BOMB_R_FAR = CELL * 0.34, BLOCK = CELL - 8;
+const BOMB_R_NEAR = CELL * 0.75, BOMB_R_FAR = CELL * 0.34, BLOCK = CELL - 8;
+// Width depends on the columns (applyCols): 10 → 340, 11 → 374, 12 → 408. A full pull always reaches the edge column.
+export let W = COLS * CELL;
+let HOME = { x: W / 2, y: PAD_Y + 42 };
+let MAX_PULL = 110;
+/** Set the board width for the next engine (one engine at a time). */
+export function applyCols(cols: number) {
+  setCols(cols);
+  W = cols * CELL;
+  HOME = { x: W / 2, y: PAD_Y + 42 };
+  MAX_PULL = cols * SENS / 2;   // half the board width in pull, at SENS per column
+}
 
 // ── Feel (agreed in the mock) ───────────────────────────────────────
 const SENS = 22;          // px of pull per column
@@ -40,19 +49,26 @@ export const ONLINE_TEXT = {
   timeUpTheirs: 'じかんぎれ！ つぎは あなたの ばん',
   touchTheirTurn: (name: string) => `まってね。${name}の ばん`,
   myTurn: 'あなたの ばん',
+  left: (name: string) => `${name}が ぬけた\nこのまま\u00a0つづくよ`,
+  next: (name: string) => `つぎは ${name}`,
 };
 
 /** Online play: the engine of each screen throws for `me` only and reports results; the other side's throws arrive as events. */
 export interface OnlineLink {
   me: SPlayer;
+  players: SPlayer[];   // who plays, in seat order (2–4)
   onShot: (turn: number, player: SPlayer, shot: ShotData) => void;
   onSkip: (turn: number, player: SPlayer) => void;
   onGrab: (turn: number, player: SPlayer, on: boolean) => void;
   onDesync: () => void;
 }
-export interface RemoteEv { type: 'shot' | 'skip' | 'grab'; player: SPlayer; turn: number; shot?: ShotData; on?: boolean }
+/** out = the move of a player who left (3–4 players): it is spent in their place, and from then on their turns pass
+ *  at once and they no longer count; their gummies stay as walls. It is written into their own turn, so it lands
+ *  at the same move on every screen. */
+export interface RemoteEv { type: 'shot' | 'skip' | 'grab' | 'out'; player: SPlayer; turn: number; shot?: ShotData; on?: boolean }
 const remoteRank = (e: RemoteEv) => e.turn * 2 + (e.type === 'grab' ? 0 : 1);
-export const encodeGrid = (g: SGrid) => g.map(row => row.map(p => (p === 'p1' ? '1' : p === 'p2' ? '2' : '.')).join('')).join('');
+export const encodeGrid = (g: SGrid) => g.map(row => row.map(p => (p ? p[1] : '.')).join('')).join('');
+const LABEL_INK: Record<SPlayer, string> = { p1: '#0E3A4F', p2: '#4A1608', p3: '#0E3F1E', p4: '#4F0E2E' };
 
 export type Holding = 'gummy' | 'bomb';
 type State = 'idle' | 'drawing' | 'flying' | 'falling' | 'rolling' | 'stuck' | 'exploding';
@@ -67,10 +83,14 @@ interface Explosion { c: number; r: number; level: BlastLevel; frame: number; hi
 interface Shard { x: number; y: number; vx: number; vy: number; rot: number; vr: number; s: number; p: SPlayer; t0: number; life: number }
 
 export interface SlingUi {
-  current: SPlayer; winner: SPlayer | null; isDraw: boolean; endNote: string; holding: Holding;
+  current: SPlayer; winner: SPlayer | null; winners: SPlayer[]; isDraw: boolean; endNote: string; holding: Holding;
   bombs: Record<SPlayer, number>; charge: Record<SPlayer, number>; bombUsed: Record<SPlayer, boolean>; wins: Record<SPlayer, number>;
   gameOver: boolean; busy: boolean; cpuTurn: boolean;
   remoteTurn: boolean; remoteGrab: boolean;   // online: the other player's turn / they are holding the gummy now
+  players: SPlayer[]; out: SPlayer[]; next: SPlayer;   // seat order, who left, who throws after the current player
+  full: boolean;   // the jar filled up and the longest run won
+  notice: { text: string; id: number } | null;   // online 3–4: someone left (shown in the bottom bar for a few seconds)
+  myTurnId: number;   // online 3–4: counts up each time the turn comes back to this screen (band flash)
 }
 
 // The CPU (always p2) shows the same pull as a person: grab, pull, hold, let go
@@ -93,12 +113,17 @@ export class SlingEngine {
 
   // game
   grid: SGrid = emptyGrid();
-  current: SPlayer = 'p1'; winner: SPlayer | null = null; isDraw = false; endNote = ''; gameOver = false;
+  current: SPlayer = 'p1'; winner: SPlayer | null = null; winners: SPlayer[] = []; isDraw = false; endNote = ''; gameOver = false;
   holding: Holding = 'gummy';
-  bombs: Record<SPlayer, number> = { p1: 0, p2: 0 };
-  charge: Record<SPlayer, number> = { p1: 0, p2: 0 };
-  bombUsed: Record<SPlayer, boolean> = { p1: false, p2: false };   // one bomb per game
-  wins: Record<SPlayer, number> = { p1: 0, p2: 0 };
+  bombs: Record<SPlayer, number> = zeroBy(0);
+  charge: Record<SPlayer, number> = zeroBy(0);
+  bombUsed: Record<SPlayer, boolean> = zeroBy(false);   // one bomb per game
+  wins: Record<SPlayer, number> = zeroBy(0);
+  readonly players: SPlayer[];   // seat order; two on one device / against the CPU
+  private out = new Set<SPlayer>();   // online 3–4: players whose out move has been applied (skipped, gummies kept, no longer counted)
+  private active() { return this.players.filter(p => !this.out.has(p)); }
+  /** who throws after p (players who left are passed over) */
+  private nextActive(p: SPlayer) { let q = nextOf(this.players, p); for (let i = 0; i < 4 && this.out.has(q); i++) q = nextOf(this.players, q); return q; }
   private nextStarter: SPlayer = 'p1';
   private winCells: [number, number][] | null = null;
 
@@ -136,16 +161,22 @@ export class SlingEngine {
   private fallAnim: { x0: number; y0: number; x1: number; y1: number; t0: number; T: number } | null = null;
   private slideAnim: { x0: number; y0: number; x1: number; y1: number; t0: number } | null = null;
   private turnStart = 0;           // online: when the current turn's 30 s started
+  private full = false;
+  private notice: { text: string; id: number } | null = null;
+  private myTurnId = 0; private myTurnAt = 0; private syncedCurrent: SPlayer | null = null;
   private result: Omit<ShotData, 'grid'> | null = null;
   private cpuPlan: CpuPlan | null = null;
   private cpuWaitFrom = 0;
   readonly names: Record<SPlayer, string>;
 
   constructor(cv: HTMLCanvasElement, fx: HTMLCanvasElement, onUi: (ui: SlingUi) => void, opts: { cpu?: boolean; online?: OnlineLink } = {}) {
+    applyCols(opts.online ? colsFor(opts.online.players.length) : 10);
     this.cv = cv; this.fx = fx; this.onUi = onUi;
     this.cpu = !!opts.cpu;
     this.online = opts.online ?? null;
-    this.names = { p1: NAME.p1, p2: this.cpu ? 'CPU' : NAME.p2 };
+    this.players = this.online?.players.length ? [...this.online.players] : ['p1', 'p2'];
+    this.nextStarter = this.players[0];
+    this.names = { p1: NAME.p1, p2: this.cpu ? 'CPU' : NAME.p2, p3: NAME.p3, p4: NAME.p4 };
     this.mainCtx = cv.getContext('2d')!; this.fxCtx = fx.getContext('2d')!; this.ctx = this.mainCtx;
     cv.width = W * this.rdpr; cv.height = H * this.rdpr;
     try { Object.assign(this.seen, JSON.parse(localStorage.getItem(DEMO_KEY) || '{}')); } catch { /* storage blocked */ }
@@ -167,8 +198,8 @@ export class SlingEngine {
   // ── Public actions ─────────────────────────────────────────────────
   newGame() {
     this.grid = emptyGrid();
-    this.current = this.nextStarter; this.winner = null; this.isDraw = false; this.endNote = ''; this.gameOver = false;
-    this.bombs = { p1: 0, p2: 0 }; this.charge = { p1: 0, p2: 0 }; this.bombUsed = { p1: false, p2: false }; this.holding = 'gummy'; this.winCells = null;
+    this.current = this.nextStarter; this.winner = null; this.winners = []; this.isDraw = false; this.endNote = ''; this.gameOver = false; this.full = false; this.syncedCurrent = null;
+    this.bombs = zeroBy(0); this.charge = zeroBy(0); this.bombUsed = zeroBy(false); this.holding = 'gummy'; this.winCells = null;
     this.flash = null; this.slip = null; this.bombGotFor = null; this.ripple = null; this.settleAnim = null; this.shards = [];
     this.turnNo = 0; this.remoteQ = []; this.replay = null; this.remoteGrab = false; this.fallAnim = null; this.slideAnim = null; this.result = null;
     this.turnStart = performance.now();
@@ -197,13 +228,14 @@ export class SlingEngine {
   /** Online: an event from the other player (kept in move order, applied when the board is still) */
   enqueueRemote(ev: RemoteEv) {
     if (!this.online || this.frozen || this.gameOver) return;
-    if (!Number.isInteger(ev.turn) || ev.turn < 0 || (ev.player !== 'p1' && ev.player !== 'p2')) return;   // not a move of this game
+    if (!Number.isInteger(ev.turn) || ev.turn < 0 || !this.players.includes(ev.player)) return;   // not a move of this game
+    if (!['shot', 'skip', 'grab', 'out'].includes(ev.type) || (ev.type === 'out' && this.players.length < 3)) return;
     const q = this.remoteQ, r = remoteRank(ev);
     let i = q.length;
     while (i > 0 && remoteRank(q[i - 1]) > r) i--;
     q.splice(i, 0, ev);
   }
-  resetWins() { this.wins = { p1: 0, p2: 0 }; this.newGame(); }
+  resetWins() { this.wins = zeroBy(0); this.newGame(); }
   toggleBomb() {
     if (this.state !== 'idle' || this.gameOver || this.isOtherTurn()) return;
     if (this.holding === 'bomb') this.holding = 'gummy';
@@ -212,11 +244,19 @@ export class SlingEngine {
   }
 
   private sync() {
+    // online 3–4: the turn came back to this screen → the held gummy hops once and the band flashes
+    const o = this.online;
+    if (o && this.players.length > 2 && !this.gameOver && this.current === o.me && this.syncedCurrent !== null && this.syncedCurrent !== o.me) {
+      this.myTurnId++; this.myTurnAt = performance.now();
+    }
+    this.syncedCurrent = this.current;
     if (this.holding === 'bomb' && this.bombs[this.current] === 0 && this.state === 'idle') this.holding = 'gummy';
     this.onUi({
-      current: this.current, winner: this.winner, isDraw: this.isDraw, endNote: this.endNote, holding: this.holding,
+      current: this.current, winner: this.winner, winners: [...this.winners], isDraw: this.isDraw, endNote: this.endNote, holding: this.holding,
       bombs: { ...this.bombs }, charge: { ...this.charge }, bombUsed: { ...this.bombUsed }, wins: { ...this.wins }, gameOver: this.gameOver, busy: this.state !== 'idle', cpuTurn: this.isCpuTurn(),
       remoteTurn: this.isRemoteTurn(), remoteGrab: this.isRemoteTurn() && this.remoteGrab,
+      players: [...this.players], out: [...this.out], next: this.nextActive(this.current),
+      full: this.full, notice: this.notice, myTurnId: this.myTurnId,
     });
   }
 
@@ -478,14 +518,15 @@ export class SlingEngine {
       }
       this.turnNo++; this.result = null; this.remoteGrab = false; this.turnStart = performance.now();
     }
-    const res = judge(this.grid, thrower);
-    if (res.winner) { this.winner = res.winner; this.winCells = res.cells; this.endNote = res.note; }
+    const res = judge(this.grid, thrower, this.active(), this.players.length > 2);
+    if (res.winner) { this.winner = res.winner; this.winners = res.winners; this.winCells = res.cells; this.endNote = res.note; this.full = !!res.full; }
     else if (res.draw) this.isDraw = true;
-    else { this.current = other(thrower); this.winCells = null; this.rollCore(); sound.pico(0.25); }
+    else { this.current = nextOf(this.players, thrower); this.winCells = null; this.rollCore(); sound.pico(0.25); }
     if (this.winner || this.isDraw) {
       this.gameOver = true; this.holding = 'gummy';
-      if (this.winner) { this.wins[this.winner]++; sound.win(); }
-      this.nextStarter = this.isDraw ? other(this.nextStarter) : other(this.winner!);   // loser starts next
+      if (this.winner) { this.winners.forEach(w => this.wins[w]++); sound.win(); }
+      // two players: the loser starts next; more: the start moves round the seats
+      this.nextStarter = this.players.length === 2 && !this.isDraw ? nextOf(this.players, this.winner!) : nextOf(this.players, this.nextStarter);
     }
     this.sync();
   }
@@ -517,15 +558,17 @@ export class SlingEngine {
     const o = this.online;
     if (o && !this.frozen && !this.gameOver && this.current === o.me) o.onGrab(this.turnNo, o.me, on);
   }
-  private passTurn(note: string) {
+  private passTurn(note: string | null) {
     if (this.state === 'drawing') { stretchStop(); this.state = 'idle'; }
     this.cpuPlan = null;
-    this.turnNo++; this.current = other(this.current); this.holding = 'gummy'; this.remoteGrab = false;
-    this.turnStart = performance.now(); this.rollCore(); this.flashText(note); sound.pico(0.25);
+    this.turnNo++; this.current = nextOf(this.players, this.current); this.holding = 'gummy'; this.remoteGrab = false;
+    this.turnStart = performance.now(); this.rollCore(); if (note) { this.flashText(note); sound.pico(0.25); }
     this.sync();
   }
   /** Online: moves received but not shown yet (the screen may be in the background, so the sender is not stalled) */
-  pendingRemote() { return this.remoteQ.length + (this.replay ? 1 : 0); }
+  pendingRemote() { return this.remoteQ.filter(e => e.turn <= this.turnNo).length + (this.replay ? 1 : 0); }
+  /** Online: this player's out move has been applied here */
+  isOut(p: SPlayer) { return this.out.has(p); }
   private onlineStep(now: number) {
     const o = this.online;
     if (!o || this.frozen || this.gameOver) return;
@@ -537,18 +580,33 @@ export class SlingEngine {
     // own time: 30 s from when this turn started here (after the other player's throw finished showing)
     if (this.current === o.me && (this.state === 'idle' || this.state === 'drawing') && now - this.turnStart >= TURN_SEC * 1000) {
       o.onSkip(this.turnNo, o.me);
-      this.passTurn(ONLINE_TEXT.timeUpMine(this.names[other(o.me)]));
+      this.passTurn(ONLINE_TEXT.timeUpMine(this.names[this.nextActive(o.me)]));
       return;
     }
     // the other player's events, in move order, only while the board is still
-    while (this.remoteQ.length && this.state === 'idle' && !this.replay && !this.gameOver && !this.frozen) {
+    while (this.state === 'idle' && !this.replay && !this.gameOver && !this.frozen) {
+      // a player who left: their turn passes at once (every screen spends the same move number on it)
+      if (this.out.has(this.current)) { this.passTurn(null); continue; }
+      if (!this.remoteQ.length) return;
       const ev = this.remoteQ[0];
-      if (ev.turn < this.turnNo) { this.remoteQ.shift(); continue; }   // already applied (sent twice)
+      if (ev.turn < this.turnNo) { this.remoteQ.shift(); continue; }   // already applied (own moves come back too)
       if (ev.turn > this.turnNo) return;                               // an earlier move has not arrived yet
       this.remoteQ.shift();
+      if (ev.type === 'out') {
+        // written into the turn of the player who left, so it is spent at the same move everywhere
+        if (ev.player !== this.current || ev.player === o.me || this.players.length < 3) { o.onDesync(); this.freeze(); return; }
+        this.out.add(ev.player);
+        this.notice = { text: ONLINE_TEXT.left(this.names[ev.player]), id: (this.notice?.id ?? 0) + 1 };
+        this.passTurn(null);
+        continue;
+      }
       if (ev.player !== this.current || ev.player === o.me) { if (ev.type !== 'grab') { o.onDesync(); this.freeze(); } return; }
       if (ev.type === 'grab') { this.remoteGrab = !!ev.on; this.remoteGrabAt = now; this.sync(); continue; }
-      if (ev.type === 'skip') { this.passTurn(ONLINE_TEXT.timeUpTheirs); continue; }
+      if (ev.type === 'skip') {
+        const nx = this.nextActive(this.current);   // 3–4 players: the one after them may not be this screen
+        this.passTurn(nx === o.me ? ONLINE_TEXT.timeUpTheirs : ONLINE_TEXT.timeUpMine(this.names[nx]));
+        continue;
+      }
       if (ev.type !== 'shot' || !ev.shot) { o.onDesync(); this.freeze(); return; }
       this.startReplay(ev.shot, now);
       return;
@@ -559,7 +617,7 @@ export class SlingEngine {
     // every number must be a whole cell index on the board (a fraction would write outside the grid)
     const cell = (v: unknown, lo: number, hi: number) => Number.isInteger(v) && (v as number) >= lo && (v as number) < hi;
     const ok = typeof sh === 'object' && sh !== null && Number.isFinite(sh.ax) && cell(sh.tc, 0, COLS) && cell(sh.c, 0, COLS)
-      && typeof sh.grid === 'string' && /^[.12]{100}$/.test(sh.grid)
+      && typeof sh.grid === 'string' && sh.grid.length === ROWS * COLS && /^[.1234]+$/.test(sh.grid)
       && (sh.kind === 'gummy'
         ? cell(sh.r, 0, ROWS) && this.topEmpty(sh.c) === sh.r
         : sh.kind === 'bomb' && this.bombs[this.current] > 0 && cell(sh.r, 0, ROWS) && cell(sh.tr, -1, ROWS) && [1, 2, 3, 4].includes(sh.lv as number));
@@ -656,6 +714,12 @@ export class SlingEngine {
   }
 
   // shown in the strip above the jar (drawTopStrip)
+  /** Online 3–4: the held gummy hops once (0.45 s) when the turn comes back to this screen; none with reduced motion */
+  private hopY(now: number) {
+    const t = (now - this.myTurnAt) / 450;
+    if (RM || !this.myTurnAt || t >= 1) return 0;
+    return t < 0.35 ? 13 * easeOut(t / 0.35) : 13 * (1 - easeIn((t - 0.35) / 0.65));
+  }
   private flashText(text: string) {
     this.flashDur = Math.min(2600, 900 + text.length * 70);
     this.flash = { text, at: performance.now() };
@@ -748,8 +812,19 @@ export class SlingEngine {
       const label = this.online && this.current === this.online.me ? ONLINE_TEXT.myTurn : `${this.names[this.current]}の ばん`, t = TONE[this.current];
       ctx.font = this.f(11); const tw = ctx.measureText(label).width, ph = 22 * this.fs;
       ctx.fillStyle = t.base; rr(ctx, 6, PAD_Y + 41 - ph / 2, tw + 16, ph, ph / 2); ctx.fill();
-      ctx.fillStyle = this.current === 'p1' ? '#0E3A4F' : '#4A1608'; ctx.textAlign = 'left'; ctx.fillText(label, 14, PAD_Y + 41 + 4 * this.fs);
-      if (this.online && !this.frozen) this.drawTimer(now, 6 + tw + 16 + 6 + 11 * this.fs, PAD_Y + 41);
+      ctx.fillStyle = LABEL_INK[this.current]; ctx.textAlign = 'left'; ctx.fillText(label, 14, PAD_Y + 41 + 4 * this.fs);
+      if (this.online && !this.frozen) {
+        // the clock sits right of the tag; on narrow boards (bigger text) it moves to the right edge so it never touches the launcher post
+        let tx = 6 + tw + 16 + 6 + 11 * this.fs;
+        if (tx + 13 * this.fs > HOME.x - 66) tx = W - 8 - 11 * this.fs;
+        this.drawTimer(now, tx, PAD_Y + 41);
+      }
+      // 3–4 players: who throws after this one, under the turn tag (left edge, clear of the held gummy)
+      if (this.online && this.players.length > 2) {
+        const nx = this.nextActive(this.current);
+        ctx.font = this.f(10); ctx.fillStyle = 'rgba(234,217,255,0.75)'; ctx.textAlign = 'left';
+        ctx.fillText(ONLINE_TEXT.next(nx === this.online.me ? 'あなた' : this.names[nx]), 10, PAD_Y + 41 + ph / 2 + 13 * this.fs);
+      }
     }
     const nudge = now - this.cpuNudgeAt < 1200;
     if (nudge) {
@@ -993,7 +1068,7 @@ export class SlingEngine {
           ctx.globalAlpha = cpuTurn ? (grab ? 0.7 : 0.45) : 1;
           ctx.lineWidth = 3;
           ctx.beginPath(); ctx.moveTo(HOME.x - 60, HOME.y); ctx.quadraticCurveTo(HOME.x, HOME.y + 18, HOME.x + 60, HOME.y); ctx.stroke();
-          drawHeld(HOME.x + shakeX, HOME.y + (RM || cpuTurn ? 0 : Math.sin(now / 260) * 2), cpuTurn ? (grab ? 0.7 : 0.45) : 1);
+          drawHeld(HOME.x + shakeX, HOME.y + (RM || cpuTurn ? 0 : Math.sin(now / 260) * 2) - this.hopY(now), cpuTurn ? (grab ? 0.7 : 0.45) : 1);
           ctx.globalAlpha = 1;
         }
         if (demo) this.drawFinger(demo);
