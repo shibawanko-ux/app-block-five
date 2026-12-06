@@ -96,7 +96,13 @@ export interface SlingUi {
 // The CPU (always p2) shows the same pull as a person: grab, pull, hold, let go
 interface CpuPlan { start: number; pullEnd: number; releaseAt: number; dx: number; dy: number }
 
-const RM = typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches;
+export const RM = typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+// The win (DESIGN.md §10): hold 0.2 s after the last gummy lands, then the line puffs one by one (90 ms apart) and
+// blows mini gummies up; mini gummies rain over the screen and bounce on the result card's top edge. None with reduced motion.
+export const WIN_HOLD = 200, WIN_POP_GAP = 90, WIN_POP_MS = 150, WIN_RAIN_AT = 600;
+const CONFETTI_MAX = 80;
+interface Confetto { p: SPlayer; x: number; y: number; vx: number; vy: number; rot: number; vr: number; s: number; sway: number; rain: boolean; slow: boolean; t0: number; bounces: number; fade: number; squash: number }
 
 export class SlingEngine {
   private cv: HTMLCanvasElement; private fx: HTMLCanvasElement;
@@ -143,6 +149,9 @@ export class SlingEngine {
   private ripple: { x: number; y: number; at: number } | null = null;
   private settleAnim: { at: number; from: Record<string, number> } | null = null;
   private shards: Shard[] = [];
+  private winAt = 0;                       // when the game was decided (the win animation runs from here)
+  private popsDone = 0;                    // how many cells of the line have puffed (each blows mini gummies up once)
+  private confetti: Confetto[] = []; private fxLast = 0;
   private bombGotFor: SPlayer | null = null; private bombGotAt = 0;
   private padHintAt = -Infinity;
   private cpuNudgeAt = -Infinity;
@@ -200,7 +209,7 @@ export class SlingEngine {
     this.grid = emptyGrid();
     this.current = this.nextStarter; this.winner = null; this.winners = []; this.isDraw = false; this.endNote = ''; this.gameOver = false; this.full = false; this.syncedCurrent = null;
     this.bombs = zeroBy(0); this.charge = zeroBy(0); this.bombUsed = zeroBy(false); this.holding = 'gummy'; this.winCells = null;
-    this.flash = null; this.slip = null; this.bombGotFor = null; this.ripple = null; this.settleAnim = null; this.shards = [];
+    this.flash = null; this.slip = null; this.bombGotFor = null; this.ripple = null; this.settleAnim = null; this.shards = []; this.confetti = []; this.winAt = 0; this.popsDone = 0;
     this.turnNo = 0; this.remoteQ = []; this.replay = null; this.remoteGrab = false; this.fallAnim = null; this.slideAnim = null; this.result = null;
     this.turnStart = performance.now();
     this.rollCore(); this.clearFlying(); this.rebuildStatics();
@@ -223,6 +232,7 @@ export class SlingEngine {
     stretchStop();
     // stop the throw in flight too, so nothing lands (and no winner appears) after the end message
     this.clearFlying(); this.fallAnim = null; this.slideAnim = null; this.replay = null; this.result = null;
+    this.confetti = []; this.winAt = 0;
     this.sync();
   }
   /** Online: an event from the other player (kept in move order, applied when the board is still) */
@@ -504,6 +514,64 @@ export class SlingEngine {
     }
   }
 
+  // ── The win ────────────────────────────────────────────────────────
+  /** How much cell i of the winning line is puffed right now (0..1) */
+  private popK(i: number, now: number) {
+    if (RM || !this.winAt) return 0;
+    const t = now - (this.winAt + WIN_HOLD + i * WIN_POP_GAP);
+    return t > 0 && t < WIN_POP_MS ? Math.sin(Math.PI * t / WIN_POP_MS) : 0;
+  }
+  /** The rain: the winners' colours (a draw: the first two players', a few and slow; the CPU's win: fewer) */
+  private queueRain(at: number) {
+    const draw = !this.winner, pool = draw ? this.active().slice(0, 2) : this.winners;
+    // leave room for the puffs (6 per cell of the line, which can be longer than 5 when two lines meet)
+    const room = CONFETTI_MAX - (this.winCells?.length ?? 5) * 6;
+    const n = Math.max(0, Math.min(room, draw ? 12 : this.cpu && this.winner === 'p2' ? 22 : 50));
+    for (let k = 0; k < n; k++) this.addConfetto(pool[k % pool.length], NaN, -20 - Math.random() * 40, (Math.random() - 0.5) * 1.2, 1 + Math.random() * 1.5, true, draw, at + k * (draw ? 70 : 28));
+  }
+  /** x = NaN: anywhere across the screen (picked when it starts) */
+  private addConfetto(p: SPlayer, x: number, y: number, vx: number, vy: number, rain: boolean, slow: boolean, t0: number) {
+    if (this.confetti.length >= CONFETTI_MAX) return;
+    this.confetti.push({ p, x, y, vx, vy, rot: Math.random() * 6, vr: (Math.random() - 0.5) * 0.12, s: 10 + Math.random() * 4, sway: Math.random() * 6, rain, slow, t0, bounces: 0, fade: 0, squash: 0 });
+  }
+  /** Mini gummies on the overlay, in its CSS px. They land on the line just below the board (the result card's top edge). */
+  private drawConfetti(now: number, box: DOMRect, r: DOMRect, k: number) {
+    const ctx = this.fxCtx, dpr = this.dpr;
+    // the line puffs one by one: each cell blows six mini gummies up once
+    if (!RM && this.winAt && this.winCells) {
+      while (this.popsDone < this.winCells.length && now >= this.winAt + WIN_HOLD + this.popsDone * WIN_POP_GAP) {
+        const [rw, c] = this.winCells[this.popsDone++], p = this.grid[rw]?.[c];
+        if (!p) continue;
+        const cx = r.left - box.left + (c * CELL + CELL / 2) * k, cy = r.top - box.top + (GY + rw * CELL + CELL / 2) * k;
+        for (let j = 0; j < 6; j++) this.addConfetto(p, cx, cy, (Math.random() - 0.5) * 3, -4.5 - Math.random() * 3, false, false, now);
+      }
+    }
+    if (!this.confetti.length) { this.fxLast = now; return; }
+    const f = Math.min(3, (now - (this.fxLast || now)) / 16.67); this.fxLast = now;
+    const floor = r.bottom - box.top + 10, left = r.left - box.left, right = r.right - box.left;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    for (let i = this.confetti.length - 1; i >= 0; i--) {
+      const q = this.confetti[i];
+      if (now < q.t0) continue;
+      if (Number.isNaN(q.x)) q.x = 10 + Math.random() * Math.max(20, box.width - 20);
+      q.vy += (q.slow ? 0.06 : q.rain ? 0.11 : 0.22) * f;
+      q.x += (q.vx + (q.rain ? Math.sin((now - q.t0) / 300 + q.sway) * 0.5 : 0)) * f; q.y += q.vy * f; q.rot += q.vr * f;
+      if (q.vy > 0 && q.y + q.s / 2 > floor && q.y - q.vy * f + q.s / 2 <= floor && q.x > left && q.x < right) {   // lands on the card's top edge: squash, bounce, then go
+        q.y = floor - q.s / 2; q.vy = -q.vy * 0.38; q.vx *= 0.7; q.bounces++; q.squash = now;
+        if (q.bounces >= 1 && !q.fade) q.fade = now;
+      }
+      let a = 1;
+      if (q.fade) { a = 1 - (now - q.fade) / 220; if (a <= 0) { this.confetti.splice(i, 1); continue; } }
+      if (q.y > box.height + 30) { this.confetti.splice(i, 1); continue; }
+      const sq = q.squash ? Math.max(0, 1 - (now - q.squash) / 160) : 0;
+      ctx.save(); ctx.translate(q.x, q.y); ctx.rotate(q.rot); ctx.scale(1 + 0.25 * sq, 1 - 0.25 * sq);
+      gummy(ctx, -q.s / 2, -q.s / 2, q.s, q.p, a);
+      ctx.restore();
+    }
+  }
+  /** "もういっかい" pressed: the rain goes at once */
+  clearConfetti() { this.confetti = []; }
+
   private endTurn() {
     const thrower = this.shot!.player;
     this.shot = null; this.state = 'idle';
@@ -525,6 +593,8 @@ export class SlingEngine {
     if (this.winner || this.isDraw) {
       this.gameOver = true; this.holding = 'gummy';
       if (this.winner) { this.winners.forEach(w => this.wins[w]++); sound.win(); }
+      this.winAt = performance.now(); this.popsDone = 0;
+      if (!RM) this.queueRain(this.winAt + WIN_HOLD + WIN_RAIN_AT);
       // two players: the loser starts next; more: the start moves round the seats
       this.nextStarter = this.players.length === 2 && !this.isDraw ? nextOf(this.players, this.winner!) : nextOf(this.players, this.nextStarter);
     }
@@ -782,7 +852,13 @@ export class SlingEngine {
       let gy = GY + r * CELL + 4;
       const from = this.settleAnim ? this.settleAnim.from[`${r}-${c}`] : undefined;
       if (from !== undefined) { const t = Math.min(1, (now - this.settleAnim!.at) / 260); gy = GY + (from + (r - from) * easeIn(t)) * CELL + 4; }
-      gummy(ctx, c * CELL + 4, gy, BLOCK, p);
+      const wi = this.winCells && this.winAt ? this.winCells.findIndex(([wr, wc]) => wr === r && wc === c) : -1;
+      const pk = wi >= 0 ? this.popK(wi, now) : 0;
+      if (pk > 0) {
+        const cx = c * CELL + CELL / 2, cy = gy + BLOCK / 2;
+        ctx.save(); ctx.translate(cx, cy); ctx.scale(1 + 0.25 * pk, 1 + 0.25 * pk); ctx.translate(-cx, -cy);
+        gummy(ctx, c * CELL + 4, gy, BLOCK, p); ctx.restore();
+      } else gummy(ctx, c * CELL + 4, gy, BLOCK, p);
     }
     this.drawTopStrip(now);
     this.drawPad(now);
@@ -820,10 +896,10 @@ export class SlingEngine {
         this.drawTimer(now, tx, PAD_Y + 41);
       }
       // 3–4 players: who throws after this one, under the turn tag (left edge, clear of the held gummy)
-      if (this.online && this.players.length > 2) {
-        const nx = this.nextActive(this.current);
+      // (only when this screen is next: the seat row at the top already shows everyone's order)
+      if (this.online && this.players.length > 2 && this.nextActive(this.current) === this.online.me && this.current !== this.online.me) {
         ctx.font = this.f(10); ctx.fillStyle = 'rgba(234,217,255,0.75)'; ctx.textAlign = 'left';
-        ctx.fillText(ONLINE_TEXT.next(nx === this.online.me ? 'あなた' : this.names[nx]), 10, PAD_Y + 41 + ph / 2 + 13 * this.fs);
+        ctx.fillText(ONLINE_TEXT.next('あなた'), 10, PAD_Y + 41 + ph / 2 + 13 * this.fs);
       }
     }
     const nudge = now - this.cpuNudgeAt < 1200;
@@ -870,7 +946,7 @@ export class SlingEngine {
       ctx.strokeStyle = COLORS.accent; ctx.lineWidth = 2; ctx.setLineDash([4, 4]);
       const landY = full ? GY + 30 : GY + this.topEmpty(col) * CELL;
       ctx.globalAlpha = 0.6; ctx.beginPath(); ctx.moveTo(a.x, GY - 8); ctx.lineTo(a.x, landY); ctx.stroke(); ctx.globalAlpha = 1; ctx.setLineDash([]);
-      ctx.font = this.f(12); ctx.textAlign = 'center'; ctx.fillStyle = COLORS.accent; ctx.fillText('はなす！', Math.max(30, Math.min(W - 30, a.x)), 12);
+      ctx.font = this.f(12); ctx.textAlign = 'center'; ctx.fillStyle = COLORS.accent; { const hw = ctx.measureText('はなす！').width / 2 + 4; ctx.fillText('はなす！', Math.max(hw, Math.min(W - hw, a.x)), 12); }
       ctx.beginPath(); ctx.moveTo(a.x - 6, GY - 14); ctx.lineTo(a.x + 6, GY - 14); ctx.lineTo(a.x, GY - 4); ctx.fill();
       if (!full) {
         const lr = this.topEmpty(col); ctx.strokeStyle = TONE[this.current].base; ctx.lineWidth = 2; ctx.setLineDash([4, 4]);
@@ -1001,8 +1077,9 @@ export class SlingEngine {
   // Nothing is written over the gummies (they stay readable).
   private drawTopStrip(now: number) {
     const ctx = this.ctx, fl = this.flash;
-    const flashOn = !!fl && now - fl.at < this.flashDur;
-    const gotOn = !!this.bombGotFor && now >= this.bombGotAt && now - this.bombGotAt < 1400;
+    const quiet = this.gameOver && this.winAt > 0 && now >= this.winAt + WIN_HOLD + 450;   // the win band has taken over
+    const flashOn = !quiet && !!fl && now - fl.at < this.flashDur;
+    const gotOn = !quiet && !!this.bombGotFor && now >= this.bombGotAt && now - this.bombGotAt < 1400;
     if (flashOn || gotOn) {
       const text = flashOn ? fl!.text : `${this.names[this.bombGotFor!]}、ばくだん ゲット！`;
       const k = flashOn ? Math.max(0, (now - fl!.at - (this.flashDur - 500)) / 500) : Math.max(0, (now - this.bombGotAt) / 1400 - 0.6) / 0.4;
@@ -1037,8 +1114,9 @@ export class SlingEngine {
     const box = fx.getBoundingClientRect(), w = Math.round(box.width * dpr), h = Math.round(box.height * dpr);
     if (fx.width !== w || fx.height !== h) { fx.width = w; fx.height = h; }
     fxCtx.setTransform(1, 0, 0, 1, 0, 0); fxCtx.clearRect(0, 0, w, h);
-    if (!((this.state === 'idle' && !this.gameOver) || this.state === 'drawing')) return;
     const r = this.cv.getBoundingClientRect(), k = r.width / W;
+    this.drawConfetti(now, box, r, k);
+    if (!((this.state === 'idle' && !this.gameOver) || this.state === 'drawing')) return;
     fxCtx.setTransform(dpr * k, 0, 0, dpr * k, dpr * (r.left - box.left), dpr * (r.top - box.top));
     this.ctx = fxCtx;
     try {
