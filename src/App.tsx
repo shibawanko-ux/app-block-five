@@ -11,17 +11,20 @@ import { starPath, starPoints } from './sling/draw';
 import { setMusic } from './sling/sound';
 import { COLORS as THEME, FONTS } from './theme';
 import {
-  createRoom, joinRoom, emitDrop, emitSettle, emitBomb, emitStart, emitSkip,
-  subscribeEvent, subscribeAllConnected, subscribeAnyOpponentDisconnect, removeRoom,
-  registerDisconnect, leaveRoomAsGuest, subscribeHostDisconnect,
+  createRoom, joinRoom, emitDrop, emitSettle, emitBomb, emitSkip, startGame as startOnlineGame, endGame, leaveRoom,
+  subscribeEvents, subscribeMeta, subscribeSeats, startPresence, rolesFor, getCid,
+  MSG_NOT_FOUND, MSG_PLAYING, MSG_FULL,
 } from './firebase';
-import type { RoomEvent } from './firebase';
+import type { RoomEvent, RoomMeta, RoomStatus, Seats, Presence } from './firebase';
 
 const { Engine, Bodies, Body, Composite, Events } = Matter;
 
 // ── Turn timer ────────────────────────────────────────────────────────────────
 const TURN_TIMEOUT_SEC = 30;
 const MAX_TIMEOUT_STREAK = 3;
+// Online: how long to wait for a disconnected player, and for a turn that never finishes
+const RECONNECT_GRACE_SEC = 30;
+const STALL_MS = (TURN_TIMEOUT_SEC + 15) * 1000;
 
 // ── Bomb ──────────────────────────────────────────────────────────────────────
 const BOMBS_PER_PLAYER = 1;
@@ -638,11 +641,22 @@ export default function App() {
   const onlineRef = useRef<{
     roomCode: string;
     myRole: Player;
-    unsubEvent: (() => void) | null;
-    unsubAllConnected: (() => void) | null;
-    unsubDisconnect: (() => void) | null;
-    unsubHostWait: (() => void) | null;
-  }>({ roomCode: '', myRole: 'p1', unsubEvent: null, unsubAllConnected: null, unsubDisconnect: null, unsubHostWait: null });
+    playerCount: PlayerCount;
+    roomStatus: RoomStatus;
+    unsubs: Array<() => void>;
+    presence: Presence | null;
+    seats: Seats;
+    seatsLoaded: boolean;
+    started: boolean;          // host: the start was sent
+    over: boolean;             // the end overlay is shown; ignore everything after
+  }>({ roomCode: '', myRole: 'p1', playerCount: 2, roomStatus: 'waiting', unsubs: [], presence: null, seats: {}, seatsLoaded: false, started: false, over: false });
+  // Online sync: move number, received moves waiting for an animation to finish, liveness
+  const turnNoRef = useRef(0);
+  const remoteQueueRef = useRef<RoomEvent[]>([]);
+  const lastProgressRef = useRef(0);
+  const offlineSinceRef = useRef<Partial<Record<Player, number>>>({});
+  const selfOfflineSinceRef = useRef<number | null>(null);
+  const [netBanner, setNetBanner] = useState<string | null>(null);
 
   const remoteBodyRef = useRef<FallingBlock | null>(null);
   const floorBodyRef = useRef<Matter.Body | null>(null);
@@ -784,12 +798,13 @@ export default function App() {
   }, []);
 
   // ── Drop block ────────────────────────────────────────────────────────────
-  const dropBlock = useCallback((x: number, player: Player) => {
-    if (fallingRef.current || explodeAnimRef.current) return;
+  /** Returns false when nothing was dropped (busy or the column is full). */
+  const dropBlock = useCallback((x: number, player: Player): boolean => {
+    if (fallingRef.current || explodeAnimRef.current) return false;
     const engine = engineRef.current;
-    if (!engine) return;
+    if (!engine) return false;
     const col = Math.floor(x / CELL);
-    if (col < 0 || col >= COLS || boardRef.current[0][col] !== null) return;
+    if (col < 0 || col >= COLS || boardRef.current[0][col] !== null) return false;
 
     const body = Bodies.rectangle(x, CELL / 2, BLOCK, BLOCK, {
       restitution: 0.15,
@@ -800,7 +815,14 @@ export default function App() {
     Composite.add(engine.world, body);
     fallingRef.current = { body, player };
     settledCntRef.current = 0;
+    return true;
   }, []);
+
+  /** A move finished (block placed, skipped, or bomb set): count it for online sync. */
+  const advanceTurnNo = () => {
+    turnNoRef.current++;
+    lastProgressRef.current = Date.now();
+  };
 
   // ── Turn timer ────────────────────────────────────────────────────────────
   const clearTurnTimer = useCallback(() => {
@@ -812,6 +834,7 @@ export default function App() {
   const startTurnTimer = useCallback((player: Player) => {
     clearTurnTimer();
     if (uiRef.current.mode === 'cpu' && player === 'p2') return;
+    if (uiRef.current.mode === 'online' && onlineRef.current.over) return;   // the online game has ended
 
     let remaining = TURN_TIMEOUT_SEC;
     setCountdown(remaining);
@@ -839,8 +862,7 @@ export default function App() {
       setAutoDropMsg(true);
       setTimeout(() => setAutoDropMsg(false), 1500);
       const x = validCols[Math.floor(Math.random() * validCols.length)] * CELL + CELL / 2;
-      dropBlock(x, player);
-      if (s.mode === 'online') emitDrop(onlineRef.current.roomCode, player, x);
+      if (dropBlock(x, player) && s.mode === 'online') emitDrop(onlineRef.current.roomCode, player, turnNoRef.current, x);
     }, TURN_TIMEOUT_SEC * 1000);
   }, [clearTurnTimer, dropBlock]);
 
@@ -870,9 +892,11 @@ export default function App() {
     Composite.remove(engine.world, falling.body);
     fallingRef.current = null;
     settledCntRef.current = 0;
+    if (uiRef.current.mode === 'online' && onlineRef.current.over) return;   // ended: place nothing, send nothing
 
     const isAuto = isAutoDropRef.current;
     isAutoDropRef.current = false;
+    const turnNo = turnNoRef.current;
 
     const col = Math.max(0, Math.min(COLS - 1, Math.floor(falling.body.position.x / CELL)));
     const board = boardRef.current;
@@ -882,11 +906,12 @@ export default function App() {
     }
     if (row === -1) {
       const next: Player = nextTurn(falling.player, playerCountRef.current);
+      advanceTurnNo();
       patchUi({ currentPlayer: next });
       // Online: this player's turn produced no board change (column full) —
       // still notify the remote client so their turn state doesn't desync.
       if (uiRef.current.mode === 'online') {
-        emitSkip(onlineRef.current.roomCode, falling.player);
+        emitSkip(onlineRef.current.roomCode, falling.player, turnNo);
       }
       if (!(uiRef.current.mode === 'cpu' && next === 'p2')) {
         startTurnTimer(next);
@@ -916,7 +941,7 @@ export default function App() {
     // Must fire before any win/draw/timeout early-return below, otherwise the
     // move that decides the game never reaches the opponent's client.
     if (uiRef.current.mode === 'online') {
-      emitSettle(onlineRef.current.roomCode, falling.player, col, row, isAuto);
+      emitSettle(onlineRef.current.roomCode, falling.player, turnNo, col, row, isAuto);
     }
 
     const wr = checkWin(newBoard, CFG.winLength);
@@ -934,6 +959,7 @@ export default function App() {
     }
 
     const next: Player = nextTurn(falling.player, playerCountRef.current);
+    advanceTurnNo();
     patchUi({ currentPlayer: next });
 
     // Process bomb timers: decrement → animate explosion if turnsLeft reaches 0
@@ -998,6 +1024,8 @@ export default function App() {
     const ctx = canvas.getContext('2d')!;
 
     const loop = () => {
+      // Online: apply received moves that were waiting for an animation to finish
+      if (remoteQueueRef.current.length) drainRemoteRef.current();
       const engine = engineRef.current;
       if (engine) {
         Engine.update(engine, 1000 / 60);
@@ -1133,10 +1161,11 @@ export default function App() {
     if (s.mode === 'cpu' && s.currentPlayer === 'p2') return;
     if (s.mode === 'online' && s.currentPlayer !== onlineRef.current.myRole) return;
     const x = Math.max(BLOCK / 2, Math.min(W - BLOCK / 2, rawX));
-    clearTurnTimer();
     isAutoDropRef.current = false;
-    dropBlock(x, s.currentPlayer);
-    if (s.mode === 'online') emitDrop(onlineRef.current.roomCode, s.currentPlayer, x);
+    // A full column drops nothing: keep the timer running and send nothing
+    if (!dropBlock(x, s.currentPlayer)) return;
+    clearTurnTimer();
+    if (s.mode === 'online') emitDrop(onlineRef.current.roomCode, s.currentPlayer, turnNoRef.current, x);
   };
 
   // ── Mouse events ──────────────────────────────────────────────────────────
@@ -1231,37 +1260,62 @@ export default function App() {
   };
 
   // ── Online: handle remote events from Firebase ────────────────────────────
+  // Events can arrive out of order on a slow line (seen: drop before start), so the queue is kept
+  // in move order: start first, then by move number, and within a move drop before settle/skip/bomb.
+  const eventRank = (ev: RoomEvent) => ev.type === 'start' ? -1 : ev.turn * 2 + (ev.type === 'drop' ? 0 : 1);
+  const enqueueRemote = (ev: RoomEvent) => {
+    const q = remoteQueueRef.current;
+    const r = eventRank(ev);
+    let i = q.length;
+    while (i > 0 && eventRank(q[i - 1]) > r) i--;
+    q.splice(i, 0, ev);
+  };
+
+  // Received moves go through a queue: a move that arrives during an explosion (or while the
+  // previous remote block is still falling) waits, so every board applies moves in the same order.
+  const drainRemoteRef = useRef<() => void>(() => {});
+  drainRemoteRef.current = () => {
+    const q = remoteQueueRef.current;
+    while (q.length) {
+      const o = onlineRef.current;
+      if (o.over || uiRef.current.mode !== 'online') { q.length = 0; return; }
+      const ev = q[0];
+      if (ev.type !== 'start') {
+        const st = uiRef.current.status;
+        if (st === 'won' || st === 'draw') { q.length = 0; return; }   // moves after the end are dropped
+        if (st !== 'playing') return;                                   // not started yet: keep
+        if (explodeAnimRef.current) return;
+        if ((ev.type === 'drop' || ev.type === 'bomb') && fallingRef.current) return;
+        if (typeof ev.turn === 'number' && ev.turn > turnNoRef.current) return;   // an earlier move has not arrived yet
+        // A drop is only the falling picture: if its move was already applied, skip it
+        if (ev.type === 'drop' && typeof ev.turn === 'number' && ev.turn < turnNoRef.current) { q.shift(); continue; }
+      }
+      q.shift();
+      handleRemoteEventRef.current(ev);
+    }
+  };
+
   const handleRemoteEventRef = useRef<(ev: RoomEvent) => void>(() => {});
   handleRemoteEventRef.current = (ev: RoomEvent) => {
-    if (ev.player === onlineRef.current.myRole) return; // ignore own events echoed back
-
     // Guest receives 'start' from host — initialize game
     if (ev.type === 'start' && ev.playerCount != null) {
+      if (uiRef.current.status === 'playing') return;
       const pc = ev.playerCount;
       resetBoardWidth(pc);
       clearPhysics();
       timeoutStreakRef.current = { p1: 0, p2: 0, p3: 0, p4: 0 };
-    setTimeoutWarnPlayer(null);
-
-      // Replace the wait-phase host-only listener with full opponent-disconnect coverage
-      onlineRef.current.unsubHostWait?.();
-      onlineRef.current.unsubHostWait = null;
-
-      // Subscribe to opponent disconnects (guests do this on start)
-      const myRole = onlineRef.current.myRole;
-      const code = onlineRef.current.roomCode;
-      const unsubDisconnect = subscribeAnyOpponentDisconnect(code, myRole, pc, (role) => {
-        if (uiRef.current.status === 'playing') {
-          onlineRef.current.unsubDisconnect?.();
-          onlineRef.current.unsubDisconnect = null;
-          setDisconnectMsg(`${role.toUpperCase()} の接続が切れました`);
-        }
-      });
-      onlineRef.current.unsubDisconnect = unsubDisconnect;
-
+      setTimeoutWarnPlayer(null);
+      turnNoRef.current = 0;
+      lastProgressRef.current = Date.now();
       setWaitingForStart(false);
       patchUi({ status: 'playing', mode: 'online', currentPlayer: 'p1', winner: null, winResult: null });
       startTurnTimer('p1');
+      return;
+    }
+
+    // Every move must be the current player's, with the move number this board expects
+    if (ev.player !== uiRef.current.currentPlayer || ev.turn !== turnNoRef.current) {
+      onlineDesyncRef.current();
       return;
     }
 
@@ -1296,7 +1350,10 @@ export default function App() {
 
       const { col, row, player } = ev;
       const board = boardRef.current;
-      if (board[row][col] !== null) return;
+      if (row < 0 || row >= ROWS || col < 0 || col >= COLS || board[row][col] !== null) {
+        onlineDesyncRef.current();
+        return;
+      }
 
       const newBoard = board.map(r => [...r]);
       newBoard[row][col] = player;
@@ -1324,6 +1381,7 @@ export default function App() {
       }
 
       const next: Player = nextTurn(player, playerCountRef.current);
+      advanceTurnNo();
       patchUi({ currentPlayer: next });
 
       // Process bomb timers
@@ -1368,6 +1426,7 @@ export default function App() {
       bombsRemainingRef.current = nb;
       setBombsRemaining(nb);
       const next: Player = nextTurn(ev.player, playerCountRef.current);
+      advanceTurnNo();
       patchUi({ currentPlayer: next });
       startTurnTimer(next);
     }
@@ -1385,6 +1444,7 @@ export default function App() {
       }
       settledCntRef.current = 0;
       const next: Player = nextTurn(ev.player, playerCountRef.current);
+      advanceTurnNo();
       patchUi({ currentPlayer: next });
       startTurnTimer(next);
     }
@@ -1404,131 +1464,304 @@ export default function App() {
     bombHoverCellRef.current = null;
 
     const next: Player = nextTurn(player, playerCountRef.current);
+    const turnNo = turnNoRef.current;
+    advanceTurnNo();
     clearTurnTimer();
     patchUi({ currentPlayer: next });
     startTurnTimer(next);
 
     if (s.mode === 'online') {
-      emitBomb(onlineRef.current.roomCode, player, col, row);
+      emitBomb(onlineRef.current.roomCode, player, turnNo, col, row);
     }
   }, [clearTurnTimer, startTurnTimer]);
 
+  // ── Online: room watchers ─────────────────────────────────────────────────
+  /** Show the end overlay once and stop everything online (the room stays for the others to read). */
+  const endOnline = (msg: string) => {
+    const o = onlineRef.current;
+    if (o.over) return;
+    o.over = true;
+    remoteQueueRef.current = [];
+    clearTurnTimer();
+    setNetBanner(null);
+    setWaitingForStart(false);
+    // stop listening and stop the falling block, so nothing moves behind the end message
+    o.unsubs.forEach(u => u());
+    o.unsubs = [];
+    o.presence?.stop();
+    const f = fallingRef.current;
+    if (f && engineRef.current) Composite.remove(engineRef.current.world, f.body);
+    fallingRef.current = null;
+    remoteBodyRef.current = null;
+    setDisconnectMsg(msg);
+  };
+
+  const MSG_SELF_LOST = 'つながらなくて おしまいになったよ';
+
+  const onlineDesyncRef = useRef<() => void>(() => {});
+  onlineDesyncRef.current = () => {
+    const o = onlineRef.current;
+    if (o.over || !o.roomCode) return;
+    endGame(o.roomCode, 'desync', o.myRole).catch(() => {});
+    endOnline(MSG_SELF_LOST);
+  };
+
+  const isResultShown = () => uiRef.current.status === 'won' || uiRef.current.status === 'draw';
+
+  const endMessage = (meta: RoomMeta): string => {
+    const me = onlineRef.current.myRole;
+    if (!meta.endBy || meta.endBy === me) return MSG_SELF_LOST;
+    const name = playerLabel(meta.endBy);
+    if (meta.endReason === 'gone') return `${name}が もどってこなかったよ。また あそぼうね`;
+    if (meta.endReason === 'left') return `${name}が ゲームを やめたよ`;
+    if (meta.endReason === 'stall') return `${name}の ばんが すすまなかったので おしまい`;
+    return MSG_SELF_LOST;
+  };
+
+  const onMetaRef = useRef<(meta: RoomMeta | null) => void>(() => {});
+  onMetaRef.current = (meta) => {
+    const o = onlineRef.current;
+    if (o.over || !o.roomCode) return;
+    if (!meta) {
+      // The host removed the room. After a result there is nothing to say.
+      if (isResultShown()) { o.presence?.stop(); return; }
+      endOnline(`${playerLabel('p1')}が ゲームを やめたよ`);
+      return;
+    }
+    o.playerCount = meta.playerCount;
+    o.roomStatus = meta.status;
+    o.presence?.setStatus(meta.status);
+    // Host: the start committed even if our own transaction call failed (e.g. dropped before the reply)
+    if (meta.status === 'playing' && o.myRole === 'p1') hostOpenBoardRef.current();
+    if (meta.status === 'ended') {
+      if (isResultShown()) { o.presence?.stop(); return; }
+      endOnline(endMessage(meta));
+    }
+  };
+
+  const onSeatsRef = useRef<(seats: Seats) => void>(() => {});
+  onSeatsRef.current = (seats) => {
+    const o = onlineRef.current;
+    o.seats = seats;
+    o.seatsLoaded = true;
+    if (o.over || !o.roomCode) return;
+    const roles = rolesFor(o.playerCount);
+    setConnectedCount(roles.filter(p => seats[p]?.online).length);
+    // Our seat now belongs to another tab (taken while we were away): we are out
+    const mySeat = seats[o.myRole];
+    if (mySeat && mySeat.cid !== getCid() && !isResultShown()) {
+      endOnline(uiRef.current.status === 'waiting' ? MSG_FULL : MSG_SELF_LOST);
+      return;
+    }
+    // Host: start once every seat is filled and online
+    if (o.myRole === 'p1' && o.roomStatus === 'waiting' && !o.started && roles.every(p => seats[p]?.online)) {
+      o.started = true;
+      const code = o.roomCode;
+      const pc = o.playerCount;
+      // The start is a transaction (still waiting, every seat online); open the board only once it commits
+      const retry = () => {
+        const cur = onlineRef.current;
+        if (cur.roomCode !== code || cur.over || cur.roomStatus !== 'waiting') return;
+        cur.started = false;
+        setTimeout(() => { if (onlineRef.current.roomCode === code) onSeatsRef.current(onlineRef.current.seats); }, 500);
+      };
+      startOnlineGame(code, pc).then(ok => { if (ok) hostOpenBoardRef.current(); else retry(); }, retry);
+    }
+  };
+
+  /** Host: open the board once the start has committed (idempotent). */
+  const hostOpenBoardRef = useRef<() => void>(() => {});
+  hostOpenBoardRef.current = () => {
+    const o = onlineRef.current;
+    if (o.over || !o.roomCode || o.myRole !== 'p1' || uiRef.current.status !== 'waiting') return;
+    o.started = true;
+    const pc = o.playerCount;
+    resetBoardWidth(pc);
+    clearPhysics();
+    timeoutStreakRef.current = { p1: 0, p2: 0, p3: 0, p4: 0 };
+    setTimeoutWarnPlayer(null);
+    turnNoRef.current = 0;
+    lastProgressRef.current = Date.now();
+    patchUi({ status: 'playing', mode: 'online', currentPlayer: 'p1', winner: null, winResult: null });
+    startTurnTimer('p1');
+  };
+
+  const onConnRef = useRef<(connected: boolean) => void>(() => {});
+  onConnRef.current = (connected) => {
+    if (connected) {
+      selfOfflineSinceRef.current = null;
+      offlineSinceRef.current = {};             // count the others again from now
+      lastProgressRef.current = Date.now();
+    } else if (selfOfflineSinceRef.current === null) {
+      selfOfflineSinceRef.current = Date.now();
+    }
+  };
+
+  const watchRoom = (code: string, role: Player, playerCount: PlayerCount) => {
+    const o = onlineRef.current;
+    o.roomCode = code;
+    o.myRole = role;
+    o.playerCount = playerCount;
+    o.roomStatus = 'waiting';
+    o.started = false;
+    o.over = false;
+    o.seats = {};
+    o.seatsLoaded = false;
+    remoteQueueRef.current = [];
+    offlineSinceRef.current = {};
+    selfOfflineSinceRef.current = null;
+    turnNoRef.current = 0;
+    o.unsubs.push(subscribeMeta(code, m => onMetaRef.current(m)));
+    o.unsubs.push(subscribeSeats(code, s => onSeatsRef.current(s)));
+    o.unsubs.push(subscribeEvents(code, ev => { enqueueRemote(ev); drainRemoteRef.current(); }));
+    o.presence = startPresence(code, role, 'waiting', c => onConnRef.current(c), () => {
+      // our seat was taken while we were away (waiting) or is gone (playing)
+      if (onlineRef.current.roomCode !== code) return;
+      if (isResultShown()) return;
+      endOnline(uiRef.current.status === 'waiting' ? MSG_FULL : MSG_SELF_LOST);
+    });
+  };
+
+  // Every 0.5 s: disconnect grace (30 s), own connection, and a turn that never finishes (45 s)
+  const netTickRef = useRef<() => void>(() => {});
+  netTickRef.current = () => {
+    const o = onlineRef.current;
+    const s = uiRef.current;
+    if (!o.roomCode || o.over || s.mode !== 'online') return;
+    const gameOn = s.status === 'playing';
+    const waitingGuest = s.status === 'waiting' && o.myRole !== 'p1';
+    if (!gameOn && !waitingGuest) { setNetBanner(null); return; }
+    const now = Date.now();
+
+    if (selfOfflineSinceRef.current !== null) {
+      lastProgressRef.current = now;
+      if (now - selfOfflineSinceRef.current >= RECONNECT_GRACE_SEC * 1000) {
+        // Only this screen ends here; the players still connected decide the shared end
+        endOnline(MSG_SELF_LOST);
+        return;
+      }
+      setNetBanner('つながらなくなったよ。つなぎなおしてるよ…');
+      return;
+    }
+    if (!o.seatsLoaded) return;
+
+    // While waiting, only the host matters (guest seats come and go)
+    const watched: Player[] = gameOn ? rolesFor(o.playerCount).filter(p => p !== o.myRole) : ['p1'];
+    let gone: Player | null = null;
+    for (const p of rolesFor(o.playerCount)) {
+      const seat = o.seats[p];
+      if (watched.includes(p) && (!seat || !seat.online)) {
+        offlineSinceRef.current[p] ??= now;
+        if (!gone) gone = p;
+      } else {
+        delete offlineSinceRef.current[p];
+      }
+    }
+    if (gone) {
+      lastProgressRef.current = now;
+      const name = playerLabel(gone);
+      const left = Math.ceil(RECONNECT_GRACE_SEC - (now - offlineSinceRef.current[gone]!) / 1000);
+      if (left <= 0) {
+        if (gameOn) endGame(o.roomCode, 'gone', gone).catch(() => {});
+        endOnline(`${name}が もどってこなかったよ。また あそぼうね`);
+        return;
+      }
+      setNetBanner(gameOn && s.currentPlayer === o.myRole
+        ? `${name}が もどるのを まってるよ（あと ${left}びょう）。そのまま あそんでね`
+        : `${name}が もどるのを まってるよ（あと ${left}びょう）`);
+      return;
+    }
+    setNetBanner(null);
+
+    if (gameOn && s.currentPlayer !== o.myRole) {
+      if (explodeAnimRef.current) lastProgressRef.current = now;
+      else if (now - lastProgressRef.current > STALL_MS) {
+        const p = s.currentPlayer;
+        endGame(o.roomCode, 'stall', p).catch(() => {});
+        endOnline(`${playerLabel(p)}の ばんが すすまなかったので おしまい`);
+      }
+    }
+  };
+  useEffect(() => {
+    const id = setInterval(() => netTickRef.current(), 500);
+    return () => clearInterval(id);
+  }, []);
+
   // ── Online: room creation (host = P1) ─────────────────────────────────────
+  const joiningRef = useRef(false);   // create/join in flight (guards a second tap or Enter)
   const createOnlineRoom = async () => {
+    if (joiningRef.current || onlineRef.current.roomCode) return;   // a second tap while creating
+    joiningRef.current = true;
     setIsConnecting(true);
     setOnlineError('');
     setConnectedCount(1);
     try {
       const playerCount = selectedPlayerCount;
       const code = await createRoom(playerCount);
-      onlineRef.current.myRole = 'p1';
-      onlineRef.current.roomCode = code;
       setCreatedCode(code);
       clearPhysics();
       patchUi({ status: 'waiting', mode: 'online', currentPlayer: 'p1', winner: null, winResult: null });
-
-      registerDisconnect(code, 'p1');
-
-      // Subscribe to events immediately (bomb/drop during wait + game events)
-      const unsubEvent = subscribeEvent(code, (ev) => handleRemoteEventRef.current(ev));
-      onlineRef.current.unsubEvent = unsubEvent;
-
-      const unsubAllConnected = subscribeAllConnected(code, playerCount, (allConnected, count) => {
-        setConnectedCount(count);
-        if (allConnected) {
-          unsubAllConnected();
-          onlineRef.current.unsubAllConnected = null;
-
-          // Subscribe to any opponent disconnect during game
-          const unsubDisconnect = subscribeAnyOpponentDisconnect(code, 'p1', playerCount, (role) => {
-            if (uiRef.current.status === 'playing') {
-              onlineRef.current.unsubDisconnect?.();
-              onlineRef.current.unsubDisconnect = null;
-              setDisconnectMsg(`${role.toUpperCase()} の接続が切れました`);
-            }
-          });
-          onlineRef.current.unsubDisconnect = unsubDisconnect;
-
-          // Host starts game and broadcasts to guests
-          resetBoardWidth(playerCount);
-          clearPhysics();
-          timeoutStreakRef.current = { p1: 0, p2: 0, p3: 0, p4: 0 };
-    setTimeoutWarnPlayer(null);
-          patchUi({ status: 'playing', mode: 'online', currentPlayer: 'p1', winner: null, winResult: null });
-          startTurnTimer('p1');
-          emitStart(code, playerCount);
-        }
-      });
-      onlineRef.current.unsubAllConnected = unsubAllConnected;
+      watchRoom(code, 'p1', playerCount);
     } catch {
       setOnlineError('ルーム作成に失敗しました。再試行してください。');
     } finally {
+      joiningRef.current = false;
       setIsConnecting(false);
     }
   };
 
   // ── Online: join room (guest = P2/P3/P4) ─────────────────────────────────
   const joinOnlineRoom = async () => {
+    if (joiningRef.current || onlineRef.current.roomCode) return;   // a second tap/Enter while joining
     const code = roomCodeInput.trim();
-    if (code.length !== 4 || !/^\d{4}$/.test(code)) {
-      setOnlineError('4桁の数字を入力してください');
+    if (/^\d{4}$/.test(code)) {
+      setOnlineError('いまは 5けたの ばんごうだよ。あいてに ページを ひらきなおして もらって、あたらしい ばんごうを きいてね');
+      return;
+    }
+    if (!/^\d{5}$/.test(code)) {
+      setOnlineError('すうじ 5つで いれてね');
       return;
     }
     setIsConnecting(true);
     setOnlineError('');
+    joiningRef.current = true;
     try {
       const myRole = await joinRoom(code); // returns 'p2', 'p3', or 'p4'
-      onlineRef.current.myRole = myRole;
-      onlineRef.current.roomCode = code;
-
-      registerDisconnect(code, myRole);
-
-      // Watch the host's connection while waiting for 'start' — otherwise a host
-      // disconnect during this phase leaves the guest stuck on the waiting screen.
-      const unsubHostWait = subscribeHostDisconnect(code, () => {
-        if (uiRef.current.status === 'waiting') {
-          onlineRef.current.unsubHostWait?.();
-          onlineRef.current.unsubHostWait = null;
-          setDisconnectMsg('ホストの接続が切れました');
-        }
-      });
-      onlineRef.current.unsubHostWait = unsubHostWait;
-
-      // Subscribe to events — 'start' event will kick off the game
-      const unsubEvent = subscribeEvent(code, (ev) => handleRemoteEventRef.current(ev));
-      onlineRef.current.unsubEvent = unsubEvent;
-
-      // Show waiting overlay until host emits 'start'
       setWaitingForStart(true);
       clearPhysics();
       patchUi({ status: 'waiting', mode: 'online', currentPlayer: 'p1', winner: null, winResult: null });
+      watchRoom(code, myRole, 2);   // the real player count arrives with meta
     } catch (e) {
-      setOnlineError(e instanceof Error ? e.message : 'エラーが発生しました');
+      const m = e instanceof Error ? e.message : '';
+      setOnlineError([MSG_NOT_FOUND, MSG_PLAYING, MSG_FULL].includes(m) ? m : 'エラーが発生しました');
     } finally {
+      joiningRef.current = false;
       setIsConnecting(false);
     }
   };
 
   const leaveOnlineRoom = () => {
     clearTurnTimer();
-    onlineRef.current.unsubEvent?.();
-    onlineRef.current.unsubAllConnected?.();
-    onlineRef.current.unsubDisconnect?.();
-    onlineRef.current.unsubHostWait?.();
-    onlineRef.current.unsubEvent = null;
-    onlineRef.current.unsubAllConnected = null;
-    onlineRef.current.unsubDisconnect = null;
-    onlineRef.current.unsubHostWait = null;
-    if (onlineRef.current.roomCode) {
-      // Only the host owns the room; a guest leaving must not delete it out
-      // from under the host and any other still-connected players.
-      if (onlineRef.current.myRole === 'p1') {
-        removeRoom(onlineRef.current.roomCode);
-      } else {
-        leaveRoomAsGuest(onlineRef.current.roomCode, onlineRef.current.myRole);
-      }
-      onlineRef.current.roomCode = '';
+    const o = onlineRef.current;
+    o.unsubs.forEach(u => u());
+    o.unsubs = [];
+    const presence = o.presence;
+    o.presence = null;
+    if (o.roomCode) {
+      const code = o.roomCode;
+      const role = o.myRole;
+      const st: RoomStatus | 'over' | 'result' = isResultShown() && !o.over ? 'result' : o.over ? 'over' : o.roomStatus;
+      // Cancel the disconnect hook first, so a removed room never comes back
+      const doLeave = () => { leaveRoom(code, role, st).catch(() => {}); };
+      if (presence) presence.stop().then(doLeave, doLeave); else doLeave();
+      o.roomCode = '';
     }
+    o.over = false;
+    o.started = false;
+    remoteQueueRef.current = [];
+    offlineSinceRef.current = {};
+    selfOfflineSinceRef.current = null;
+    setNetBanner(null);
     setCreatedCode('');
     setRoomCodeInput('');
     setOnlineError('');
@@ -1563,6 +1796,7 @@ export default function App() {
   };
 
   const statusText = () => {
+    if (ui.mode === 'online' && disconnectMsg) return '';   // the end message speaks instead
     if (ui.status === 'waiting') return waitingForStart ? 'ホストを待っています…' : 'みんなを待っています…';
     if (ui.status === 'won' && ui.winner) return `${playerLabel(ui.winner)}の勝ち！`;
     if (ui.status === 'draw') return '引き分け';
@@ -1571,6 +1805,7 @@ export default function App() {
       !(ui.mode === 'online' && ui.currentPlayer !== onlineRef.current.myRole);
     if (actionMode === 'bomb' && isMyTurnNow) return 'ばくだんを しかける';
     if (ui.mode === 'online') {
+      if (netBanner) return '';   // the disconnect notice speaks instead of the turn label
       return ui.currentPlayer === onlineRef.current.myRole
         ? 'あなたの ばん'
         : `${playerLabel(ui.currentPlayer)}の ばん`;
@@ -1653,6 +1888,15 @@ export default function App() {
         );
       })()}
 
+      {/* Online: thin notice while someone (or this tab) is disconnected — play is not stopped */}
+      {netBanner && ui.mode === 'online' && (
+        <div role="status" style={{
+          width: canvasCols * cellPx, maxWidth: 'calc(100vw - 32px)', padding: '6px 12px', borderRadius: 10,
+          background: hexToRgba(THEME.fuse, 0.16), boxShadow: `inset 0 0 0 1.5px ${hexToRgba(THEME.fuse, 0.5)}`,
+          color: THEME.text, fontSize: 13, fontWeight: 700, lineHeight: 1.4, textAlign: 'center',
+        }}>{netBanner}</div>
+      )}
+
       {/* Canvas — horizontally scrollable for wide boards */}
       <div style={{ position: 'relative', overflowX: 'auto', maxWidth: '100vw' }}>
         <canvas
@@ -1714,7 +1958,7 @@ export default function App() {
         )}
 
         {/* ── Title / Mode selection / Online / Waiting overlay ───────────── */}
-        {(ui.status === 'idle' || ui.status === 'waiting') && !waitingForStart && (
+        {(ui.status === 'idle' || ui.status === 'waiting') && !waitingForStart && !disconnectMsg && (
           // Full screen (not inside the old board's box), so small phones see every button (DESIGN.md §5)
           <div style={{
             position: 'fixed', inset: 0, zIndex: 30,
@@ -1781,7 +2025,7 @@ export default function App() {
               <div style={{ textAlign: 'center' }}>
                 <div style={{ fontSize: 22, fontWeight: 800, color: '#FFF6EC', letterSpacing: 4 }}>オンライン対戦</div>
                 <p style={{ color: '#BFAED6', fontSize: 12, marginTop: 8, letterSpacing: 2 }}>
-                  ルームを作るか、4けたのコードで参加
+                  へやを つくる？ ばんごうで はいる？
                 </p>
               </div>
 
@@ -1841,10 +2085,11 @@ export default function App() {
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 12, alignItems: 'center' }}>
                   <input
                     type="text"
-                    maxLength={4}
-                    placeholder="4桁のコード"
+                    inputMode="numeric"
+                    maxLength={5}
+                    placeholder="5けたの ばんごう"
                     value={roomCodeInput}
-                    onChange={e => setRoomCodeInput(e.target.value.replace(/\D/g, '').slice(0, 4))}
+                    onChange={e => setRoomCodeInput(e.target.value.replace(/\D/g, '').slice(0, 5))}
                     onKeyDown={e => e.key === 'Enter' && joinOnlineRoom()}
                     style={{
                       width: 180, padding: '12px 16px', borderRadius: 10,
@@ -1980,7 +2225,8 @@ export default function App() {
         const active = actionMode === 'bomb' && isMyTurn;
         const disabled = !isMyTurn || (remaining === 0 && !active);
         const warn = isMyTurn && timeoutWarnPlayer === ui.currentPlayer;
-        const hint = !isMyTurn
+        const hint = ui.mode === 'online' && netBanner ? ''
+          : !isMyTurn
           ? (ui.mode === 'cpu' ? 'CPUが考え中…' : 'あいての ばん。少し待っててね')
           : active
             ? (bombNotice ? 'そこには しかけられないよ。あいてのグミをタップ' : 'あいてのグミをタップ。2手あとに まわり十字が消える（自分のグミも）')
