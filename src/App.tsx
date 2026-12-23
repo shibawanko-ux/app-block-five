@@ -6,7 +6,7 @@ import { checkWin, createBoard, isDraw } from './gameLogic';
 import { getCpuMove } from './cpuPlayer';
 import SlingGame, { PlayerChip } from './sling/SlingGame';
 import type { SlingEngine, RemoteEv } from './sling/engine';
-import { NAME as SLING_NAME, type SPlayer } from './sling/rules';
+import { NAME as SLING_NAME, colsFor, validStones, type SPlayer } from './sling/rules';
 import MuteButton from './sling/MuteButton';
 import SoundTest from './sling/SoundTest';
 import { starPath, starPoints } from './sling/draw';
@@ -634,6 +634,9 @@ export default function App() {
   const [slingOn, setSlingOn] = useState<false | '2player' | 'cpu'>(false);
   // Online games use the pull controls (2026-12-06): the room/presence logic stays here, the game is SlingGame
   const [slingOnline, setSlingOnline] = useState<SPlayer | null>(null);
+  // Host: put grey stones in a 3–4 player jar (on by default; switched off to compare in a play test). Kept on this device.
+  const [stonesOn, setStonesOn] = useState(() => { try { return localStorage.getItem('bf.stones') !== '0'; } catch { return true; } });
+  const toggleStones = () => setStonesOn(v => { try { localStorage.setItem('bf.stones', v ? '0' : '1'); } catch { /* storage blocked */ } return !v; });
   const slingOnlineRef = useRef<SPlayer | null>(null);
   const slingEngRef = useRef<SlingEngine | null>(null);
   const slingLogRef = useRef<RemoteEv[]>([]);   // every move event of this game, replayed into each new engine (it may mount after events arrive, or twice in dev)
@@ -657,11 +660,12 @@ export default function App() {
     started: boolean;          // host: the start was sent
     over: boolean;             // the end overlay is shown; ignore everything after
     players: Player[];         // who plays (set at start, seat order)
+    stones: string;            // 3–4 players: grey stones chosen by the host at start ('' = none)
     out: Partial<Record<Player, string>>;   // 3–4 players: who left (from meta)
     goneAsked: Partial<Record<Player, boolean>>;  // this tab already tried to record them as gone (cleared when they come back)
     outClaimTurn: number;      // the move this tab last tried to fill with an out (once per move)
     pendingMoves: MoveRec[];   // moves that arrived before the seats / players were known
-  }>({ roomCode: '', myRole: 'p1', playerCount: 2, roomStatus: 'waiting', unsubs: [], presence: null, seats: {}, seatsLoaded: false, started: false, over: false, players: [], out: {}, goneAsked: {}, outClaimTurn: -1, pendingMoves: [] });
+  }>({ roomCode: '', myRole: 'p1', playerCount: 2, roomStatus: 'waiting', unsubs: [], presence: null, seats: {}, seatsLoaded: false, started: false, over: false, players: [], stones: '', out: {}, goneAsked: {}, outClaimTurn: -1, pendingMoves: [] });
   // Online sync: move number, received moves waiting for an animation to finish, liveness
   const turnNoRef = useRef(0);
   const remoteQueueRef = useRef<RoomEvent[]>([]);
@@ -1312,7 +1316,7 @@ export default function App() {
     if (ev.type === 'start' && ev.playerCount != null) {
       if (uiRef.current.status === 'playing') return;
       if (ev.player !== 'p1' || !fromSeat(ev)) return;   // only the host's own tab starts the game
-      if (!takePlayers(ev.players)) return;
+      if (!takePlayers(ev.players, ev.stones)) return;
       openSlingOnline();
       return;
     }
@@ -1537,7 +1541,7 @@ export default function App() {
     }
     o.playerCount = meta.playerCount;
     o.roomStatus = meta.status;
-    if (meta.status === 'playing' && !takePlayers(meta.players)) return;
+    if (meta.status === 'playing' && !takePlayers(meta.players, meta.stones)) return;
     o.out = meta.out ?? {};
     // the others recorded this tab as gone (it was away too long): it is out of the game
     if (o.out[o.myRole] && meta.status === 'playing' && !isResultShown()) { endOnline(MSG_SELF_LOST); return; }
@@ -1579,17 +1583,19 @@ export default function App() {
     o.started = true;
     const code = o.roomCode;
     const undo = () => { const cur = onlineRef.current; if (cur.roomCode === code && cur.roomStatus === 'waiting') cur.started = false; };
-    startOnlineGame(code).then(players => { if (players && takePlayers(players)) hostOpenBoardRef.current(); else undo(); }, undo);
+    startOnlineGame(code, stonesOn).then(st => { if (st && takePlayers(st.players, st.stones)) hostOpenBoardRef.current(); else undo(); }, undo);
   };
 
   /** Keep the players of this game (from the start event or meta). False = not a valid list, or this tab is not in it. */
-  const takePlayers = (list: unknown): boolean => {
+  const takePlayers = (list: unknown, stones?: unknown): boolean => {
     const o = onlineRef.current;
     if (o.players.length) return o.players.includes(o.myRole);
     const ok = Array.isArray(list) && list.length >= 2 && list.length <= 4 && list[0] === 'p1'
       && list.every((p, i) => ['p1', 'p2', 'p3', 'p4'].includes(p) && list.indexOf(p) === i);
     if (!ok) return false;
     o.players = list as Player[];
+    // the stones come with the players (same write): a bad value means no stones, and the boards would differ → the first move ends it
+    o.stones = list.length > 2 && validStones(stones, colsFor(list.length)) ? stones : '';
     if (!o.players.includes(o.myRole)) { endOnline(MSG_PLAYING); return false; }   // started without this seat
     return true;
   };
@@ -1713,6 +1719,7 @@ export default function App() {
     o.seats = {};
     o.seatsLoaded = false;
     o.players = [];
+    o.stones = '';
     o.out = {};
     o.goneAsked = {};
     o.outClaimTurn = -1;
@@ -1908,6 +1915,7 @@ export default function App() {
     o.over = false;
     o.started = false;
     o.players = [];
+    o.stones = '';
     o.out = {};
     o.goneAsked = {};
     o.outClaimTurn = -1;
@@ -2304,6 +2312,16 @@ export default function App() {
                   background: connectedCount >= 2 ? THEME.accent : 'rgba(255,255,255,0.12)', color: connectedCount >= 2 ? THEME.bgTop : THEME.muted,
                   cursor: connectedCount >= 2 ? 'pointer' : 'default',
                 }}>はじめる</button>}
+                {onlineRef.current.myRole === 'p1' && (
+                  // wording passed the writer / tester gate (2026-12-23 ⑤)
+                  <button id="stonesSwitch" role="switch" aria-checked={stonesOn} onClick={toggleStones} style={{
+                    display: 'flex', alignItems: 'center', gap: 8, margin: '10px auto 0', padding: '6px 12px', borderRadius: 999,
+                    border: `1.5px solid ${THEME.glass}`, background: 'transparent', color: THEME.text, fontFamily: FONTS.heading, fontSize: 12, cursor: 'pointer',
+                  }}>
+                    3〜4にんなら いしを おく
+                    <span style={{ padding: '2px 10px', borderRadius: 999, background: stonesOn ? '#8A8494' : 'rgba(255,255,255,0.12)', color: stonesOn ? '#fff' : THEME.muted }}>{stonesOn ? 'あり' : 'なし'}</span>
+                  </button>
+                )}
                 <p style={{ color: '#BFAED6', fontSize: 12, marginTop: 4 }}>
                   このコードを友だちに教えてね
                 </p>
@@ -2441,6 +2459,7 @@ export default function App() {
         <SlingGame key="online" onMenu={resetGame} online={{
           me: slingOnline,
           players: onlineRef.current.players as SPlayer[],
+          stones: onlineRef.current.stones,
           banner: netBanner,
           endMsg: disconnectMsg,
           voided: onlineVoided,

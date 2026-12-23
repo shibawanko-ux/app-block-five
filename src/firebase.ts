@@ -5,6 +5,7 @@ import {
 } from 'firebase/database';
 import type { OnDisconnect } from 'firebase/database';
 import type { Player, PlayerCount } from './types';
+import { colsFor, makeStones } from './sling/rules';
 
 const app = initializeApp({
   apiKey:            import.meta.env.VITE_FIREBASE_API_KEY,
@@ -39,6 +40,7 @@ export interface RoomMeta {
   v: 4;
   playerCount: PlayerCount;
   players?: Player[];
+  stones?: string;     // 3–4 players: grey stone heights per column ('1'/'2'), chosen by the host at start; missing = none
   out?: Partial<Record<Player, 'gone' | 'left'>>;   // 3–4 players: who left (their next turn is filled with an out move; the rest play on)
   status: RoomStatus;
   endReason?: EndReason;
@@ -59,6 +61,7 @@ export interface RoomEvent {
   timeout?: boolean;    // settle: true if auto-dropped
   playerCount?: PlayerCount; // start event
   players?: Player[];   // start event: who plays, in seat order
+  stones?: string;      // start event: grey stones (same as meta.stones)
   shot?: ShotData;      // shot: what the thrower's physics decided
   on?: boolean;         // grab: true = picked up the gummy/bomb, false = put it back without throwing
   ts?: object | number;
@@ -209,7 +212,7 @@ export const emitSkip = (code: string, player: Player, turn: number) =>
 /** Host only: flip the room to playing and post the start event in one transaction —
  *  only while it is still waiting, the host is online and at least 2 seats are online.
  *  The players are the seats online at that moment, in seat order. Resolves them if it started (null if not). */
-export async function startGame(code: string): Promise<Player[] | null> {
+export async function startGame(code: string, withStones = true): Promise<{ players: Player[]; stones: string } | null> {
   const key = push(ref(db, `rooms/${code}/events`)).key!;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const res = await runTransaction(ref(db, `rooms/${code}`), (cur: any) => {
@@ -219,14 +222,16 @@ export async function startGame(code: string): Promise<Player[] | null> {
     if (seats.p1?.cid !== CID) return;
     const players = rolesFor(cur.meta.playerCount).filter(p => seats[p]?.online);
     if (players.length < 2 || players[0] !== 'p1') return;
+    // 3–4 players: the host picks the stones once, so every screen starts on the same board (none with 2, or when switched off)
+    const stones = withStones && players.length > 2 ? makeStones(colsFor(players.length)) : '';
     return {
       ...cur,
-      meta: { ...cur.meta, status: 'playing', players },
-      events: { ...(cur.events ?? {}), [key]: { type: 'start', player: 'p1', cid: CID, turn: 0, playerCount: players.length, players, ts: Date.now() } },
+      meta: { ...cur.meta, status: 'playing', players, ...(stones ? { stones } : {}) },
+      events: { ...(cur.events ?? {}), [key]: { type: 'start', player: 'p1', cid: CID, turn: 0, playerCount: players.length, players, ...(stones ? { stones } : {}), ts: Date.now() } },
     };
   }, { applyLocally: false });
   const ok = res.committed && res.snapshot.child('meta/status').val() === 'playing' && res.snapshot.child(`events/${key}`).exists();
-  return ok ? (res.snapshot.child('meta/players').val() as Player[]) : null;
+  return ok ? { players: res.snapshot.child('meta/players').val() as Player[], stones: (res.snapshot.child('meta/stones').val() as string | null) ?? '' } : null;
 }
 
 /** Every event in order, including the ones sent while this tab was offline. */

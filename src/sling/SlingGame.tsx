@@ -2,10 +2,10 @@
 import { useEffect, useRef, useState } from 'react';
 import { COLORS as THEME, FONTS } from '../theme';
 import { CELL, H, ONLINE_TEXT, RM, SlingEngine, WIN_HOLD, type OnlineLink, type SlingUi } from './engine';
-import { HEART_SVG, MARK_INK, TRI_PTS, starPath } from './draw';
+import { HEART_SVG, MARK_EDGE, MARK_INK, TRI_PTS, markWidth, starPath } from './draw';
 import MuteButton from './MuteButton';
 import { unlock } from './sound';
-import { BOMB_EVERY, NAME, colsFor, type SPlayer } from './rules';
+import { NAME, colsFor, type SPlayer } from './rules';
 
 
 const TONE = { p1: THEME.p1, p2: THEME.p2, p3: THEME.p3, p4: THEME.p4 };
@@ -20,12 +20,17 @@ export function PlayerChip({ player, size }: { player: SPlayer; size: number }) 
       background: `linear-gradient(160deg, ${t.light}, ${t.base} 55%, ${t.deep})`,
       boxShadow: 'inset 0 -3px 0 rgba(0,0,0,0.22), inset 0 2px 0 rgba(255,255,255,0.35)',
     }}>
-      {player === 'p1'
-        ? <span style={{ width: size * 0.4, height: size * 0.4, borderRadius: '50%', border: `${Math.max(2, size * 0.09)}px solid ${MARK_INK.p1}` }} />
-        : <svg width={size * 0.6} height={size * 0.6} viewBox="-1 -1 2 2" aria-hidden>
-            <path d={player === 'p2' ? starPath(0.95, 0.42) : player === 'p3' ? 'M' + TRI_PTS.map(([x, y]) => `${x * 0.9} ${y * 0.9}`).join('L') + 'Z' : HEART_SVG}
-              fill="none" stroke={MARK_INK[player]} strokeWidth={0.24} strokeLinejoin="round" />
-          </svg>}
+      {(() => {   // same mark as the board: a white line with a thin dark edge (draw.ts gummy)
+        const u = size * 0.3, w = markWidth(size) / u, e = (markWidth(size) + 2) / u;
+        const d = player === 'p1' ? 'M0.63 0A0.63 0.63 0 1 1 -0.63 0A0.63 0.63 0 1 1 0.63 0Z'
+          : player === 'p2' ? starPath(0.95, 0.42) : player === 'p3' ? 'M' + TRI_PTS.map(([x, y]) => `${x * 0.9} ${y * 0.9}`).join('L') + 'Z' : HEART_SVG;
+        return (
+          <svg width={size * 0.6} height={size * 0.6} viewBox="-1 -1 2 2" aria-hidden style={{ overflow: 'visible' }}>
+            <path d={d} fill="none" stroke={MARK_EDGE} strokeWidth={e} strokeLinejoin="round" />
+            <path d={d} fill="none" stroke={MARK_INK[player]} strokeWidth={w} strokeLinejoin="round" />
+          </svg>
+        );
+      })()}
     </span>
   );
 }
@@ -35,6 +40,22 @@ export function PlayerChip({ player, size }: { player: SPlayer; size: number }) 
 function boardWidth() {
   const vw = window.innerWidth, vh = window.innerHeight;
   return Math.max(200, Math.floor(Math.min(560, vw - 32, (vh - 60) * 0.49)));
+}
+
+const holdingBombOf = (ui: SlingUi) => ui.holding === 'bomb';
+
+/** Ring round the bomb button: n arcs, the first `filled` lemon (each one turns in 200 ms) */
+function BombRing({ n, filled, size }: { n: number; filled: number; size: number }) {
+  const R = 28, gap = 0.12, p = (a: number) => `${(32 + R * Math.cos(a)).toFixed(2)} ${(32 + R * Math.sin(a)).toFixed(2)}`;
+  return (
+    <svg aria-hidden viewBox="0 0 64 64" width={size} height={size} style={{ position: 'absolute', left: '50%', top: '50%', transform: 'translate(-50%, -50%)', pointerEvents: 'none', overflow: 'visible' }}>
+      {Array.from({ length: n }, (_, i) => {
+        const a0 = -Math.PI / 2 + i * 2 * Math.PI / n + gap / 2, a1 = -Math.PI / 2 + (i + 1) * 2 * Math.PI / n - gap / 2;
+        return <path key={i} d={`M ${p(a0)} A ${R} ${R} 0 0 1 ${p(a1)}`} fill="none" strokeWidth={5} strokeLinecap="round"
+          stroke={i < filled ? THEME.accent : 'rgba(255,255,255,0.2)'} style={{ transition: 'stroke 0.2s ease-out' }} />;
+      })}
+    </svg>
+  );
 }
 
 function BombBall({ size = 26 }: { size?: number }) {
@@ -56,15 +77,11 @@ export interface SlingOnline extends OnlineLink {
 
 // Online wording (✍️ writer + 🧪 tester gate, 2026-12-06)
 const OT = {
-  theirTurn: (n: string) => `${n}の ばん だよ`,
-  theirGrab: (n: string) => `${n}が ねらってる！`,
   quitWarn: 'もう1かい おすと やめるよ',
   ended: 'おしまい',
   winMine: 'やったね！ またあそぼう',
   winTheirs: 'おしい！ つぎは かてるよ',
   toMenu: 'メニューへ',
-  bombHint: 'ばくだんを ひいて\nきんいろで はなす',
-  bombUsed: 'ばくだんは つかったよ\n1しあい 1かい だけ',
   seatMe: 'あなた',
   seatNext: 'つぎ',
   winners: (n: number, all: boolean) => all ? 'みんなの かち！' : n === 2 ? 'ふたりの かち！' : `${n}にんの かち！`,
@@ -89,7 +106,8 @@ function SeatRow({ ui, me, names, width, height }: { ui: SlingUi; me: SPlayer; n
               <PlayerChip player={p} size={now ? 26 : 22} />
             </span>
             <span style={{ fontFamily: FONTS.heading, fontSize: 12, lineHeight: 1.15, color: now ? THEME.text : SOFT, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', maxWidth: '100%' }}>{names[p]}</span>
-            {!out && <span style={{ position: 'absolute', top: 4, right: 3, fontSize: 10, fontWeight: 800, lineHeight: '15px', padding: '0 5px', borderRadius: 999, background: ui.bombs[p] > 0 ? '#D9244A' : 'rgba(255,255,255,0.18)', color: ui.bombs[p] > 0 ? '#fff' : THEME.muted }}>×{ui.bombs[p]}</span>}
+            {/* holding a bomb: a small bomb on the seat's corner (no ×N count — 2026-12-23 requirement A2) */}
+            <span aria-hidden style={{ position: 'absolute', top: 3, right: 4, display: 'grid', transition: 'transform 0.25s ease-out, opacity 0.2s', opacity: !out && ui.bombs[p] > 0 ? 1 : 0, transform: !out && ui.bombs[p] > 0 ? 'none' : 'scale(0.6)' }}><BombBall size={14} /></span>
             {/* one tag per seat; when this screen is next it keeps 「あなた」 and the seat's edge lights lemon instead (the launcher says 「つぎは あなた」) */}
             {(p === me || next) && <span style={{
               position: 'absolute', top: -7, left: 4, fontSize: 10, fontWeight: 800, lineHeight: '14px', padding: '0 6px', borderRadius: 999, whiteSpace: 'nowrap',
@@ -136,6 +154,7 @@ export default function SlingGame({ onMenu, cpu = false, online }: { onMenu: () 
     const link: OnlineLink | undefined = onlineRef.current && {
       me: onlineRef.current.me,
       players: onlineRef.current.players,
+      stones: onlineRef.current.stones,
       onShot: (t, p, sh) => onlineRef.current?.onShot(t, p, sh),
       onSkip: (t, p) => onlineRef.current?.onSkip(t, p),
       onGrab: (t, p, on) => onlineRef.current?.onGrab(t, p, on),
@@ -218,20 +237,26 @@ export default function SlingGame({ onMenu, cpu = false, online }: { onMenu: () 
   // 3–4 players: the bomb button and its dots always show this screen's own bombs; the others are chips on the right
   const bp: SPlayer | null = ui ? (multi && me ? me : ui.current) : null;
   const myBombs = ui && bp ? ui.bombs[bp] : 0;
+  // a full ring: the button glows (lemon pulse) for as long as the bomb is held; it does not wait for the turn
+  const glow = !!ui && !ui.gameOver && !holdingBombOf(ui) && myBombs > 0;
+  const btnS = sz(52, 48);
+  // the bomb hops once when it fills (not with reduced motion)
+  const [popKey, setPopKey] = useState(0);
+  const lastBombs = useRef(0);
+  useEffect(() => {
+    if (myBombs > lastBombs.current && !RM) setPopKey(k => k + 1);
+    lastBombs.current = myBombs;
+  }, [myBombs]);
   const have = ui ? ui.bombs[ui.current] : 0;
   const holdingBomb = ui?.holding === 'bomb';
   const btnDisabled = !ui || ui.gameOver || ui.busy || ui.cpuTurn || ui.remoteTurn || ended || (!holdingBomb && have === 0);
-  const ready = !!ui && !ui.gameOver && !ui.cpuTurn && !ui.remoteTurn && !holdingBomb && have > 0;
   const hint = !ui || ui.gameOver ? ''
     : online?.banner ? online.banner
     : online && askQuit ? OT.quitWarn
     : notice ? notice
-    : ui.cpuTurn ? 'CPUが かんがえ中…'
-    : ui.remoteTurn ? (ui.remoteGrab ? OT.theirGrab(names[ui.current]) : OT.theirTurn(names[ui.current]))
-    : ui.busy ? ''
-    : holdingBomb ? OT.bombHint
-    : ui.bombUsed[ui.current] ? OT.bombUsed
-    : have === 0 ? `ばくだんまで あと${BOMB_EVERY - ui.charge[ui.current]}かい` : 'ばくだんボタンを おすと つかえるよ！';
+    // only what matters is written here (lost connection / someone left / quit check): whose turn it is shows in the
+    // seat row and on the pad, and the bomb shows itself on its button (2026-12-23 たくやさん)
+    : '';
 
   return (
     <div onPointerDown={unlock} onPointerUp={unlock} style={{ position: 'fixed', inset: 0, zIndex: 40, overflowY: 'auto', minHeight: '100dvh', background: `radial-gradient(120% 70% at 50% 0%, ${THEME.bgTop} 0%, ${THEME.bg} 60%)`, color: THEME.text, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'flex-start', gap: 10, padding: `${topPad}px 16px max(16px, env(safe-area-inset-bottom))`, fontFamily: FONTS.body }}>
@@ -257,7 +282,8 @@ export default function SlingGame({ onMenu, cpu = false, online }: { onMenu: () 
               }}>{bandText}</span>
             </span>
             {/* one-on-one: the other side's bombs sit on the band's right (the bottom bar is full on narrow screens) */}
-            {ui && !multi && !winBand && !gameOver && <span style={{ marginLeft: 'auto', flexShrink: 0, fontSize: sz(13, 12), fontWeight: 800, color: SOFT, whiteSpace: 'nowrap' }}>あいて ×{ui.bombs[ui.next]}</span>}
+            {/* two players: the other one holds a bomb → 「あいて」 and a small bomb (no ×N count — 2026-12-23 requirement A2) */}
+            {ui && !multi && !winBand && !gameOver && ui.bombs[ui.next] > 0 && <span aria-label="あいては ばくだんを もってる" style={{ marginLeft: 'auto', flexShrink: 0, display: 'flex', alignItems: 'center', gap: 4, fontSize: sz(13, 12), fontWeight: 800, color: SOFT, whiteSpace: 'nowrap' }}>あいて <BombBall size={16} /></span>}
           </div>}
       {/* the result, read out once (the band itself can be swapped for the seat row, so it is not the live region) */}
       <span role="status" aria-live="polite" style={{ position: 'absolute', width: 1, height: 1, overflow: 'hidden', clip: 'rect(0 0 0 0)', whiteSpace: 'nowrap' }}>{winBand ? winText : noResult ? endMsg : ''}</span>
@@ -273,24 +299,19 @@ export default function SlingGame({ onMenu, cpu = false, online }: { onMenu: () 
             <button
               onClick={() => engRef.current?.toggleBomb()}
               disabled={btnDisabled}
-              aria-label={holdingBomb ? 'グミに もどす' : 'ばくだんに もちかえる'}
-              className={ready ? 'bomb-ready' : undefined}
+              aria-label={holdingBomb ? 'グミに もどす' : myBombs > 0 ? 'ばくだんに もちかえる' : `ばくだんまで ${ui.charge[bp!]}/${ui.need[bp!]}`}
+              className={glow ? 'bomb-ready' : undefined}
               style={{
-                position: 'relative', width: sz(52, 48), height: sz(52, 48), borderRadius: 16, flexShrink: 0, padding: 0, display: 'grid', placeItems: 'center',
-                border: `2px solid ${holdingBomb ? THEME.fuse : THEME.glass}`,
-                background: holdingBomb ? 'rgba(255,59,92,0.18)' : 'rgba(255,255,255,0.06)',
-                boxShadow: holdingBomb ? '0 0 14px rgba(255,59,92,0.6)' : 'none',
-                opacity: btnDisabled && !holdingBomb ? 0.35 : 1, cursor: btnDisabled ? 'not-allowed' : 'pointer',
+                position: 'relative', width: btnS, height: btnS, borderRadius: '50%', flexShrink: 0, padding: 0, display: 'grid', placeItems: 'center',
+                border: `2px solid ${holdingBomb ? '#fff' : THEME.glass}`,
+                background: holdingBomb ? THEME.fuse : 'rgba(255,255,255,0.08)',
+                cursor: btnDisabled ? 'default' : 'pointer',
               }}
             >
-              <BombBall size={sz(26, 24)} />
-              <span style={{ position: 'absolute', bottom: -6, right: -6, padding: '2px 6px', borderRadius: 999, background: myBombs > 0 ? '#D9244A' : '#5A4A6E', color: '#fff', fontSize: sz(11, 11), fontWeight: 900 }}>×{myBombs}</span>
+              {/* the ring fills one step per gummy toward the next bomb (5, then 7, then 9); full while a bomb is held */}
+              <BombRing n={ui.need[bp!]} filled={myBombs > 0 ? ui.need[bp!] : ui.charge[bp!]} size={btnS + 12} />
+              <span key={popKey} className={popKey ? 'bomb-pop' : undefined} style={{ display: 'grid' }}><BombBall size={sz(26, 24)} /></span>
             </button>
-            <div style={{ display: 'flex', gap: 4, marginTop: 4 }} aria-label={`ばくだんまで ${ui.charge[bp!]}/${BOMB_EVERY}`}>
-              {Array.from({ length: BOMB_EVERY }, (_, i) => (
-                <i key={i} style={{ width: sz(6, 6), height: sz(6, 6), borderRadius: '50%', background: ui.bombUsed[bp!] ? 'rgba(255,255,255,0.08)' : i < ui.charge[bp!] ? THEME.accent : 'rgba(255,255,255,0.2)' }} />
-              ))}
-            </div>
           </div>
           <span role={online?.banner || notice ? 'status' : undefined} style={{
             flex: 1, minWidth: 0, fontSize: (notice && hint === notice) || hint === OT.quitWarn ? sz(13, 12) : sz(14, 14), fontWeight: 800, color: SOFT, lineHeight: 1.4, lineBreak: 'strict', wordBreak: 'keep-all', overflowWrap: 'anywhere', whiteSpace: 'pre-line',

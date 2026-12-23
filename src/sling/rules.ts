@@ -3,7 +3,10 @@
 
 export type SPlayer = 'p1' | 'p2' | 'p3' | 'p4';
 export const ALL_SP: SPlayer[] = ['p1', 'p2', 'p3', 'p4'];
-export type SCell = SPlayer | null;
+/** A grey stone (3–4 players): nobody's, never counted for five in a row or the full-jar length; a bomb breaks it */
+export const STONE = 'x' as const;
+export type SCell = SPlayer | typeof STONE | null;
+export const isPlayer = (v: SCell): v is SPlayer => !!v && v !== STONE;
 export type SGrid = SCell[][];
 export type BlastLevel = 1 | 2 | 3 | 4;
 
@@ -13,7 +16,23 @@ export const colsFor = (players: number) => (players >= 4 ? 12 : players === 3 ?
 export function setCols(n: number) { COLS = n; }
 export const ROWS = 10;
 export const WIN_LEN = 5;
-export const BOMB_EVERY = 5;   // gummies thrown per bomb
+/** Gummies to throw for the next bomb: 5, then 7 after the first is used, then 9 (and 9 from then on) */
+export const BOMB_STEPS = [5, 7, 9] as const;
+export const bombNeed = (used: number) => BOMB_STEPS[Math.min(Math.max(0, used), BOMB_STEPS.length - 1)];
+
+/** Stone heights per column for a 3–4 player jar: the bottom row full, about half the columns one higher
+ *  (neighbours differ by one row at most). As a string of '1'/'2', one per column, so it can be sent as is. */
+export function makeStones(cols: number, rnd: () => number = Math.random): string {
+  const h = Array<number>(cols).fill(1), idx = Array.from({ length: cols }, (_, i) => i);
+  for (let i = cols - 1; i > 0; i--) { const j = Math.floor(rnd() * (i + 1)); [idx[i], idx[j]] = [idx[j], idx[i]]; }
+  idx.slice(0, Math.round(cols / 2)).forEach(i => { h[i] = 2; });
+  return h.join('');
+}
+export const validStones = (v: unknown, cols: number): v is string => typeof v === 'string' && v.length === cols && /^[12]+$/.test(v);
+/** Puts the stones into an empty grid */
+export function placeStones(grid: SGrid, stones: string) {
+  for (let c = 0; c < stones.length && c < COLS; c++) for (let k = 0; k < Number(stones[c]); k++) grid[ROWS - 1 - k][c] = STONE;
+}
 
 export const NAME: Record<SPlayer, string> = { p1: 'ソーダ', p2: 'オレンジ', p3: 'メロン', p4: 'ピーチ' };
 export const other = (p: SPlayer): SPlayer => (p === 'p1' ? 'p2' : 'p1');
@@ -46,8 +65,8 @@ export function blastCells(level: BlastLevel, c: number, r: number): [number, nu
 export function compact(grid: SGrid): Record<string, number> {
   const from: Record<string, number> = {};
   for (let c = 0; c < COLS; c++) {
-    const st: [SPlayer, number][] = [];
-    for (let r = ROWS - 1; r >= 0; r--) { const p = grid[r][c]; if (p) st.push([p, r]); }
+    const st: [SPlayer | typeof STONE, number][] = [];
+    for (let r = ROWS - 1; r >= 0; r--) { const p = grid[r][c]; if (p) st.push([p, r]); }   // stones fall like gummies
     for (let r = ROWS - 1; r >= 0; r--) {
       const it = st.shift();
       grid[r][c] = it ? it[0] : null;
@@ -61,7 +80,7 @@ export function compact(grid: SGrid): Record<string, number> {
 export function findLines(grid: SGrid): Partial<Record<SPlayer, [number, number][]>> {
   const dirs = [[0, 1], [1, 0], [1, 1], [1, -1]] as const, found: Partial<Record<SPlayer, [number, number][]>> = {};
   for (let r = 0; r < ROWS; r++) for (let c = 0; c < COLS; c++) {
-    const p = grid[r][c]; if (!p || found[p]) continue;
+    const p = grid[r][c]; if (!isPlayer(p) || found[p]) continue;
     for (const [dr, dc] of dirs) {
       const cells: [number, number][] = [[r, c]];
       for (let k = 1; k < WIN_LEN; k++) {

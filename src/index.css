@@ -49,11 +49,14 @@ body {
 
 /* Pull-everything game (src/sling): ready bomb button pulse, result card rise (DESIGN.md §10) */
 .bomb-ready { animation: bomb-ready 1s ease-in-out infinite; }
-@keyframes bomb-ready { 50% { box-shadow: 0 0 14px rgba(255,59,92,0.7); border-color: #FF3B5C; } }
+@keyframes bomb-ready { 0%, 100% { box-shadow: 0 0 6px rgba(255,225,77,0.35); } 50% { box-shadow: 0 0 22px 4px rgba(255,225,77,0.85); transform: scale(1.06); } }
+.bomb-pop { animation: bomb-pop 0.35s ease-out; }
+@keyframes bomb-pop { 50% { transform: scale(1.25); } }
 .result-rise { animation: result-rise 0.35s ease-out both; }
 @keyframes result-rise { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
 @media (prefers-reduced-motion: reduce) {
-  .bomb-ready { animation: none; border-color: #FF3B5C !important; }
+  .bomb-ready { animation: none; box-shadow: 0 0 16px 3px rgba(255,225,77,0.8); }
+  .bomb-pop { animation: none; }
   .result-rise { animation: none; }
 }
 

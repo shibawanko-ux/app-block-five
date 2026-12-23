@@ -4,10 +4,10 @@
 import Matter from 'matter-js';
 import { COLORS } from '../theme';
 import {
-  ARM_LEN, BOMB_EVERY, COLS, LEVEL_NAME, setCols, NAME, ROWS, WIN_LEN, blastCells, compact, emptyGrid, judge, levelFromImpact, nextOf, topEmpty, zeroBy, colsFor,
-  type BlastLevel, type SGrid, type SPlayer,
+  ARM_LEN, bombNeed, COLS, STONE, isPlayer, placeStones, validStones, LEVEL_NAME, setCols, NAME, ROWS, WIN_LEN, blastCells, compact, emptyGrid, judge, levelFromImpact, nextOf, topEmpty, zeroBy, colsFor,
+  type BlastLevel, type SCell, type SGrid, type SPlayer,
 } from './rules';
-import { TONE, bombShape, easeIn, easeOut, gummy, rr } from './draw';
+import { TONE, bombShape, cellBlock, easeIn, easeOut, gummy, rr, toneOf } from './draw';
 import { getCpuMove } from '../cpuPlayer';
 import { sound, stretchStop, unlock } from './sound';
 import type { ShotData } from '../firebase';
@@ -40,6 +40,7 @@ const ARM = 14;           // a gummy needs this much pull DOWN before it can be 
 const CHARGE_SEC = 0.9;   // power bar: empty → full
 const FUSE_MS = 500;
 const DEMO_KEY = 'slingDemoSeen';
+const THROWN_KEY = 'slingThrown';   // this device has thrown a gummy / a bomb once: the launcher's how-to line is not needed any more
 export const TURN_SEC = 30;   // online only: one throw per 30 s, then the turn passes
 
 // Online wording (✍️ writer + 🧪 tester gate, 2026-12-06)
@@ -57,6 +58,7 @@ export const ONLINE_TEXT = {
 export interface OnlineLink {
   me: SPlayer;
   players: SPlayer[];   // who plays, in seat order (2–4)
+  stones?: string;      // 3–4 players: stone heights per column, chosen by the host ('' / missing = none)
   onShot: (turn: number, player: SPlayer, shot: ShotData) => void;
   onSkip: (turn: number, player: SPlayer) => void;
   onGrab: (turn: number, player: SPlayer, on: boolean) => void;
@@ -67,7 +69,7 @@ export interface OnlineLink {
  *  at the same move on every screen. */
 export interface RemoteEv { type: 'shot' | 'skip' | 'grab' | 'out'; player: SPlayer; turn: number; shot?: ShotData; on?: boolean }
 const remoteRank = (e: RemoteEv) => e.turn * 2 + (e.type === 'grab' ? 0 : 1);
-export const encodeGrid = (g: SGrid) => g.map(row => row.map(p => (p ? p[1] : '.')).join('')).join('');
+export const encodeGrid = (g: SGrid) => g.map(row => row.map(p => (p === STONE ? 'x' : p ? p[1] : '.')).join('')).join('');
 const LABEL_INK: Record<SPlayer, string> = { p1: '#0E3A4F', p2: '#4A1608', p3: '#0E3F1E', p4: '#4F0E2E' };
 
 export type Holding = 'gummy' | 'bomb';
@@ -79,12 +81,12 @@ interface GummyShot { kind: 'gummy'; aimX: number; col: number; t0: number; play
 interface BombShot { kind: 'bomb'; target: { c: number; r: number }; power: number; core: boolean; t0: number; player: SPlayer; sx: number; sy: number }
 type Shot = GummyShot | BombShot;
 interface Fuse { c: number; r: number; at: number; level: BlastLevel }
-interface Explosion { c: number; r: number; level: BlastLevel; frame: number; hitCount: number; cells: { rr: number; cc: number; p: SPlayer | null }[] }
-interface Shard { x: number; y: number; vx: number; vy: number; rot: number; vr: number; s: number; p: SPlayer; t0: number; life: number }
+interface Explosion { c: number; r: number; level: BlastLevel; frame: number; hitCount: number; cells: { rr: number; cc: number; p: SCell }[] }
+interface Shard { x: number; y: number; vx: number; vy: number; rot: number; vr: number; s: number; p: SPlayer | typeof STONE; t0: number; life: number }
 
 export interface SlingUi {
   current: SPlayer; winner: SPlayer | null; winners: SPlayer[]; isDraw: boolean; endNote: string; holding: Holding;
-  bombs: Record<SPlayer, number>; charge: Record<SPlayer, number>; bombUsed: Record<SPlayer, boolean>; wins: Record<SPlayer, number>;
+  bombs: Record<SPlayer, number>; charge: Record<SPlayer, number>; need: Record<SPlayer, number>; wins: Record<SPlayer, number>;   // need = gummies for the next bomb (5→7→9)
   gameOver: boolean; busy: boolean; cpuTurn: boolean;
   remoteTurn: boolean; remoteGrab: boolean;   // online: the other player's turn / they are holding the gummy now
   players: SPlayer[]; out: SPlayer[]; next: SPlayer;   // seat order, who left, who throws after the current player
@@ -123,7 +125,8 @@ export class SlingEngine {
   holding: Holding = 'gummy';
   bombs: Record<SPlayer, number> = zeroBy(0);
   charge: Record<SPlayer, number> = zeroBy(0);
-  bombUsed: Record<SPlayer, boolean> = zeroBy(false);   // one bomb per game
+  bombUses: Record<SPlayer, number> = zeroBy(0);   // bombs thrown this game: the next one takes longer (5→7→9)
+  private stones = '';   // 3–4 players: stone heights per column ('' = none)
   wins: Record<SPlayer, number> = zeroBy(0);
   readonly players: SPlayer[];   // seat order; two on one device / against the CPU
   private out = new Set<SPlayer>();   // online 3–4: players whose out move has been applied (skipped, gummies kept, no longer counted)
@@ -157,6 +160,8 @@ export class SlingEngine {
   private cpuNudgeAt = -Infinity;
   private wasInCore = false;   // the person tried to pull during the CPU's turn
   private seen: Record<Holding, boolean> = { gummy: false, bomb: false };
+  private thrown: Record<Holding, boolean> = { gummy: false, bomb: false };
+  private introAt = -Infinity;   // when this game's "5つ ならべたら かち！" show started (2026-12-23 requirement A6)
 
   private cpu: boolean;
   private online: OnlineLink | null;
@@ -185,10 +190,12 @@ export class SlingEngine {
     this.online = opts.online ?? null;
     this.players = this.online?.players.length ? [...this.online.players] : ['p1', 'p2'];
     this.nextStarter = this.players[0];
+    if (this.players.length > 2 && validStones(this.online?.stones, COLS)) this.stones = this.online!.stones!;
     this.names = { p1: NAME.p1, p2: this.cpu ? 'CPU' : NAME.p2, p3: NAME.p3, p4: NAME.p4 };
     this.mainCtx = cv.getContext('2d')!; this.fxCtx = fx.getContext('2d')!; this.ctx = this.mainCtx;
     cv.width = W * this.rdpr; cv.height = H * this.rdpr;
     try { Object.assign(this.seen, JSON.parse(localStorage.getItem(DEMO_KEY) || '{}')); } catch { /* storage blocked */ }
+    try { Object.assign(this.thrown, JSON.parse(localStorage.getItem(THROWN_KEY) || '{}')); } catch { /* storage blocked */ }
     Events.on(this.engine, 'collisionStart', this.onCollision);
     this.attachInput();
     this.newGame();
@@ -207,11 +214,12 @@ export class SlingEngine {
   // ── Public actions ─────────────────────────────────────────────────
   newGame() {
     this.grid = emptyGrid();
+    if (this.stones) placeStones(this.grid, this.stones);
     this.current = this.nextStarter; this.winner = null; this.winners = []; this.isDraw = false; this.endNote = ''; this.gameOver = false; this.full = false; this.syncedCurrent = null;
-    this.bombs = zeroBy(0); this.charge = zeroBy(0); this.bombUsed = zeroBy(false); this.holding = 'gummy'; this.winCells = null;
+    this.bombs = zeroBy(0); this.charge = zeroBy(0); this.bombUses = zeroBy(0); this.holding = 'gummy'; this.winCells = null;
     this.flash = null; this.slip = null; this.bombGotFor = null; this.ripple = null; this.settleAnim = null; this.shards = []; this.confetti = []; this.winAt = 0; this.popsDone = 0;
     this.turnNo = 0; this.remoteQ = []; this.replay = null; this.remoteGrab = false; this.fallAnim = null; this.slideAnim = null; this.result = null;
-    this.turnStart = performance.now();
+    this.turnStart = performance.now(); this.introAt = this.turnStart;
     this.rollCore(); this.clearFlying(); this.rebuildStatics();
     if (this.online) this.flashText(ONLINE_TEXT.youAre(this.names[this.online.me]));
     this.sync();
@@ -263,7 +271,7 @@ export class SlingEngine {
     if (this.holding === 'bomb' && this.bombs[this.current] === 0 && this.state === 'idle') this.holding = 'gummy';
     this.onUi({
       current: this.current, winner: this.winner, winners: [...this.winners], isDraw: this.isDraw, endNote: this.endNote, holding: this.holding,
-      bombs: { ...this.bombs }, charge: { ...this.charge }, bombUsed: { ...this.bombUsed }, wins: { ...this.wins }, gameOver: this.gameOver, busy: this.state !== 'idle', cpuTurn: this.isCpuTurn(),
+      bombs: { ...this.bombs }, charge: { ...this.charge }, need: { p1: bombNeed(this.bombUses.p1), p2: bombNeed(this.bombUses.p2), p3: bombNeed(this.bombUses.p3), p4: bombNeed(this.bombUses.p4) }, wins: { ...this.wins }, gameOver: this.gameOver, busy: this.state !== 'idle', cpuTurn: this.isCpuTurn(),
       remoteTurn: this.isRemoteTurn(), remoteGrab: this.isRemoteTurn() && this.remoteGrab,
       players: [...this.players], out: [...this.out], next: this.nextActive(this.current),
       full: this.full, notice: this.notice, myTurnId: this.myTurnId,
@@ -378,7 +386,11 @@ export class SlingEngine {
         kind: 'bomb', target: { c: this.colOf(a.x), r: Math.max(-1, Math.min(ROWS - 1, Math.floor((a.y - GY) / CELL))) },
         power: pw, core: this.isCore(pw), t0: now, player: this.current, sx, sy,
       };
-      this.bombs[this.current] = 0; this.bombUsed[this.current] = true;   // used up the moment it is thrown, hit or miss — and no more this game
+      this.useBomb();   // used up the moment it is thrown, hit or miss
+    }
+    if (!this.isOtherTurn() && !this.thrown[this.holding]) {   // a person's own throw (the CPU also comes through here)
+      this.thrown[this.holding] = true;
+      try { localStorage.setItem(THROWN_KEY, JSON.stringify(this.thrown)); } catch { /* storage blocked */ }
     }
     sound.pop(Math.min(1, this.pullVec().len / MAX_PULL));
     this.state = 'flying';
@@ -422,15 +434,18 @@ export class SlingEngine {
       sound.squish(n);
     } else sound.boing();
     this.rebuildStatics();
-    if (this.bombs[s.player] === 0 && !this.bombUsed[s.player]) {
-      this.charge[s.player] = Math.min(BOMB_EVERY, this.charge[s.player] + 1);
-      if (this.charge[s.player] === BOMB_EVERY) {
+    if (this.bombs[s.player] === 0) {   // holding a bomb stops the count (one bomb at a time)
+      const need = bombNeed(this.bombUses[s.player]);
+      this.charge[s.player] = Math.min(need, this.charge[s.player] + 1);
+      if (this.charge[s.player] === need) {
         this.bombs[s.player] = 1; this.bombGotFor = s.player; this.bombGotAt = performance.now() + (this.flash ? 900 : 0);
         sound.coin(Math.max(0, this.bombGotAt - performance.now()) / 1000);   // scheduled by Web Audio, with the 「ばくだん ゲット！」 text
       }
     }
     this.endTurn();
   }
+  /** The bomb leaves the hand: the count starts again from 0 toward the next, longer step */
+  private useBomb() { const p = this.current; this.bombs[p] = 0; this.charge[p] = 0; this.bombUses[p]++; }
   private blastLevel(s: BombShot, lv: BlastLevel): BlastLevel { return s.core ? 4 : lv; }
   private bombArrive(s: BombShot) {
     const { target } = s, cx = target.c * CELL + CELL / 2, speed = 3 + s.power * 10;
@@ -506,7 +521,7 @@ export class SlingEngine {
     this.holding = 'gummy';
     this.endTurn();
   }
-  private burst(x: number, y: number, p: SPlayer, delay: number, level: BlastLevel) {
+  private burst(x: number, y: number, p: SPlayer | typeof STONE, delay: number, level: BlastLevel) {
     const t0 = performance.now() + delay, n = level === 4 ? 9 : 7;
     for (let i = 0; i < n; i++) {
       const a = -Math.PI / 2 + (Math.random() - 0.5) * Math.PI * 1.6, sp = 2.2 + Math.random() * (level === 4 ? 4.5 : 3);
@@ -541,7 +556,7 @@ export class SlingEngine {
     if (!RM && this.winAt && this.winCells) {
       while (this.popsDone < this.winCells.length && now >= this.winAt + WIN_HOLD + this.popsDone * WIN_POP_GAP) {
         const [rw, c] = this.winCells[this.popsDone++], p = this.grid[rw]?.[c];
-        if (!p) continue;
+        if (!isPlayer(p)) continue;
         const cx = r.left - box.left + (c * CELL + CELL / 2) * k, cy = r.top - box.top + (GY + rw * CELL + CELL / 2) * k;
         for (let j = 0; j < 6; j++) this.addConfetto(p, cx, cy, (Math.random() - 0.5) * 3, -4.5 - Math.random() * 3, false, false, now);
       }
@@ -687,7 +702,7 @@ export class SlingEngine {
     // every number must be a whole cell index on the board (a fraction would write outside the grid)
     const cell = (v: unknown, lo: number, hi: number) => Number.isInteger(v) && (v as number) >= lo && (v as number) < hi;
     const ok = typeof sh === 'object' && sh !== null && Number.isFinite(sh.ax) && cell(sh.tc, 0, COLS) && cell(sh.c, 0, COLS)
-      && typeof sh.grid === 'string' && sh.grid.length === ROWS * COLS && /^[.1234]+$/.test(sh.grid)
+      && typeof sh.grid === 'string' && sh.grid.length === ROWS * COLS && /^[.1234x]+$/.test(sh.grid)
       && (sh.kind === 'gummy'
         ? cell(sh.r, 0, ROWS) && this.topEmpty(sh.c) === sh.r
         : sh.kind === 'bomb' && this.bombs[this.current] > 0 && cell(sh.r, 0, ROWS) && cell(sh.tr, -1, ROWS) && [1, 2, 3, 4].includes(sh.lv as number));
@@ -714,7 +729,7 @@ export class SlingEngine {
     if (sh.kind === 'gummy') this.shot = { kind: 'gummy', aimX: sh.ax, col: sh.tc, t0: now, player: this.current, sx, sy };
     else {
       this.shot = { kind: 'bomb', target: { c: sh.tc, r: sh.tr ?? 0 }, power: 0.5, core: !!sh.core, t0: now, player: this.current, sx, sy };
-      this.bombs[this.current] = 0; this.bombUsed[this.current] = true;
+      this.useBomb();
     }
     sound.pop(Math.min(1, this.pullVec().len / MAX_PULL));
     this.state = 'flying';
@@ -759,7 +774,8 @@ export class SlingEngine {
       dx = (W / 2 - tx) * MAX_PULL / (W / 2);
       dy = Math.max(0, Math.min(1, (GY + BOARD_H - 4 - ty) / (BOARD_H + 18))) * MAX_PULL * 0.5;
     } else {
-      const col = getCpuMove(this.grid, 'p2', 'p1', WIN_LEN);
+      // the CPU plays two-player games only (no stones); a stone would read as nobody's wall, so p4 (absent) stands in
+      const col = getCpuMove(this.grid.map(row => row.map(v => (v === STONE ? 'p4' : v))), 'p2', 'p1', WIN_LEN);
       const tx = col * CELL + CELL / 2 + (Math.random() - 0.5) * CELL * 0.5;   // not always dead centre: the CPU can slip too
       dx = (W / 2 - tx) * SENS / CELL;
       dy = 24 + Math.random() * 16;
@@ -857,10 +873,11 @@ export class SlingEngine {
       if (pk > 0) {
         const cx = c * CELL + CELL / 2, cy = gy + BLOCK / 2;
         ctx.save(); ctx.translate(cx, cy); ctx.scale(1 + 0.25 * pk, 1 + 0.25 * pk); ctx.translate(-cx, -cy);
-        gummy(ctx, c * CELL + 4, gy, BLOCK, p); ctx.restore();
-      } else gummy(ctx, c * CELL + 4, gy, BLOCK, p);
+        cellBlock(ctx, c * CELL + 4, gy, BLOCK, p); ctx.restore();
+      } else cellBlock(ctx, c * CELL + 4, gy, BLOCK, p);
     }
     this.drawTopStrip(now);
+    this.drawIntro(now);
     this.drawPad(now);
     if (this.state === 'drawing') this.drawAim(now);
     this.drawFlight(now);
@@ -912,8 +929,10 @@ export class SlingEngine {
       const msg = nudge ? (this.online ? ONLINE_TEXT.touchTheirTurn(this.names[this.current]) : 'いまは CPUの ばん だよ')
         : this.isOtherTurn() ? ''
         : now - this.padHintAt < 1500 ? 'したの グミを ひっぱってね'
-        : this.holding === 'bomb' ? 'ひっぱって、きんいろで はなす' : 'したに ひいて、よこで ねらって はなす';
-      if (this.state === 'idle' || nudge) ctx.fillText(msg, W / 2, PAD_Y + 95, W - 12);
+        // the how-to line only until this device has thrown that kind once (2026-12-23 requirement A5 / たくやさん)
+        : this.thrown[this.holding] ? ''
+        : this.holding === 'bomb' ? 'ひいて、わの きんいろで はなす' : 'したに ひいて、ねらって はなす';
+      if ((this.state === 'idle' && !this.introOn(now)) || nudge) ctx.fillText(msg, W / 2, PAD_Y + 95, W - 12);
     }
   }
 
@@ -956,25 +975,29 @@ export class SlingEngine {
       const c = this.colOf(a.x), r = Math.floor((a.y - GY) / CELL);
       ctx.fillStyle = 'rgba(255,225,77,0.10)'; ctx.fillRect(c * CELL, GY, CELL, BOARD_H); if (r >= 0 && r < ROWS) ctx.fillRect(0, GY + r * CELL, W, CELL);
       const hitsGummy = r >= 0 && r < ROWS && !!this.grid[r][c];
-      ctx.strokeStyle = hitsGummy ? COLORS.fuse : 'rgba(255,255,255,0.7)'; ctx.lineWidth = 2.5; ctx.beginPath(); ctx.arc(a.x, a.y, 10, 0, 7); ctx.stroke();
-      if (!hitsGummy) { ctx.fillStyle = 'rgba(255,255,255,0.8)'; ctx.font = this.f(11); ctx.textAlign = 'left'; ctx.fillText('↓ おちる', Math.min(W - 52, a.x + 14), a.y + 4); }
-      ctx.beginPath(); ctx.moveTo(a.x - 16, a.y); ctx.lineTo(a.x - 6, a.y); ctx.moveTo(a.x + 6, a.y); ctx.lineTo(a.x + 16, a.y);
-      ctx.moveTo(a.x, a.y - 16); ctx.lineTo(a.x, a.y - 6); ctx.moveTo(a.x, a.y + 6); ctx.lineTo(a.x, a.y + 16); ctx.stroke();
-      // one power bar with the gold band inside
-      const pw = this.chargePower(now), bx = W / 2 - 100, by = PAD_Y + 6, bh = 12;
-      ctx.fillStyle = 'rgba(255,255,255,0.12)'; rr(ctx, bx, by, 200, bh, 6); ctx.fill();
-      const g2 = ctx.createLinearGradient(bx, 0, bx + 200, 0); g2.addColorStop(0, '#FF9A6B'); g2.addColorStop(1, COLORS.fuse);
-      ctx.fillStyle = g2; rr(ctx, bx, by, 200 * pw, bh, 6); ctx.fill();
-      const inCore = this.isCore(pw);
-      // the gold band always has a white edge and a ▼ above it, so it doesn't rely on colour alone
-      const cx0 = bx + 200 * this.coreLo, cw = 200 * this.coreW;
-      ctx.fillStyle = inCore ? '#FFF6B0' : 'rgba(255,225,77,0.95)'; rr(ctx, cx0, by - 3, cw, bh + 6, 4); ctx.fill();
-      ctx.strokeStyle = '#fff'; ctx.lineWidth = inCore ? 3 : 1.5; ctx.stroke();
-      // ▼ sits above the bar, clear of the white power line, in lemon with a white edge
-      ctx.fillStyle = COLORS.accent; ctx.strokeStyle = '#fff'; ctx.lineWidth = 1.5; ctx.lineJoin = 'round';
-      ctx.beginPath(); ctx.moveTo(cx0 + cw / 2 - 7, by - 17); ctx.lineTo(cx0 + cw / 2 + 7, by - 17); ctx.lineTo(cx0 + cw / 2, by - 8); ctx.closePath(); ctx.fill(); ctx.stroke();
-      ctx.fillStyle = '#fff'; ctx.fillRect(bx + 200 * pw - 2, by - 5, 4, bh + 10);
-      ctx.fillStyle = COLORS.text; ctx.font = this.f(12); ctx.textAlign = 'right'; ctx.fillText('いきおい', W / 2 - 106, PAD_Y + 17);
+      const col = hitsGummy ? COLORS.fuse : 'rgba(255,255,255,0.7)';
+      // the reticle (2026-12-23 requirement A3): a ring round the cross fills with the power, the gold band sits on it,
+      // and inside the band a second ring lights outside. The power shows only here: no power bar on the pad (たくやさん). Red over a gummy, white over an empty cell. No 「↓ おちる」.
+      // the gold band always sits at the top under the ▼; where the power line starts moves with the band's draw each turn (たくやさん)
+      const pw = this.chargePower(now), R = 20, a0 = -Math.PI / 2 - (this.coreLo + this.coreW / 2) * 2 * Math.PI;
+      ctx.lineCap = 'butt';
+      ctx.lineWidth = 5; ctx.strokeStyle = hitsGummy ? 'rgba(255,59,92,0.35)' : 'rgba(255,255,255,0.15)'; ctx.beginPath(); ctx.arc(a.x, a.y, R, 0, 7); ctx.stroke();
+      ctx.lineWidth = 3; ctx.strokeStyle = '#FF7A6B'; ctx.beginPath(); ctx.arc(a.x, a.y, R, a0, a0 + pw * 2 * Math.PI); ctx.stroke();
+      // the gold band sits on top of the power line, so it stays in sight after the line passes it (as on the old bar)
+      ctx.lineWidth = 5; ctx.strokeStyle = 'rgba(255,225,77,0.95)'; ctx.beginPath(); ctx.arc(a.x, a.y, R, a0 + this.coreLo * 2 * Math.PI, a0 + (this.coreLo + this.coreW) * 2 * Math.PI); ctx.stroke();
+      ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(a.x + Math.cos(a0) * R, a.y + Math.sin(a0) * R, 2.5, 0, 7); ctx.fill();   // where the line starts
+      if (this.isCore(pw)) { ctx.lineWidth = 2; ctx.strokeStyle = '#FFF6B0'; ctx.beginPath(); ctx.arc(a.x, a.y, R + 5, 0, 7); ctx.stroke(); }
+      { // ▼ above the ring, pointing down at the gold band: "let go here" (lemon with a white edge, like the old bar's ▼)
+        const th = -Math.PI / 2, tr = R + 12;
+        const ux = Math.cos(th), uy = Math.sin(th), tip = tr - 7, base = tr + 3;   // tip toward the ring, base outside
+        ctx.fillStyle = COLORS.accent; ctx.strokeStyle = '#fff'; ctx.lineWidth = 1.5; ctx.lineJoin = 'round';
+        ctx.beginPath(); ctx.moveTo(a.x + ux * tip, a.y + uy * tip);
+        ctx.lineTo(a.x + ux * base - uy * 6, a.y + uy * base + ux * 6); ctx.lineTo(a.x + ux * base + uy * 6, a.y + uy * base - ux * 6);
+        ctx.closePath(); ctx.fill(); ctx.stroke();
+      }
+      ctx.lineCap = 'round'; ctx.lineWidth = 2; ctx.strokeStyle = col; ctx.beginPath();
+      ctx.moveTo(a.x - 14, a.y); ctx.lineTo(a.x - 6, a.y); ctx.moveTo(a.x + 6, a.y); ctx.lineTo(a.x + 14, a.y);
+      ctx.moveTo(a.x, a.y - 14); ctx.lineTo(a.x, a.y - 6); ctx.moveTo(a.x, a.y + 6); ctx.lineTo(a.x, a.y + 14); ctx.stroke();
     }
     if (!this.isArmed()) {
       ctx.fillStyle = COLORS.accent; ctx.font = this.f(13); ctx.textAlign = 'center';
@@ -1053,7 +1076,7 @@ export class SlingEngine {
         const d = Math.abs(r0 - exn.r) + Math.abs(cc - exn.c), k = (f - d * 2.5) / 8;
         if (k >= 1) return;
         const s2 = BLOCK * (k <= 0 ? 1 : 1 + k * 0.35);
-        gummy(ctx, cc * CELL + CELL / 2 - s2 / 2, GY + r0 * CELL + CELL / 2 - s2 / 2, s2, p, k <= 0 ? 1 : 1 - k);
+        cellBlock(ctx, cc * CELL + CELL / 2 - s2 / 2, GY + r0 * CELL + CELL / 2 - s2 / 2, s2, p, k <= 0 ? 1 : 1 - k);
       });
       // light runs out from the centre along the cross, cell by cell
       const cx = exn.c * CELL + CELL / 2, cy = GY + exn.r * CELL + CELL / 2, fade = Math.max(0, 1 - f / 22);
@@ -1088,10 +1111,43 @@ export class SlingEngine {
       ctx.fillStyle = 'rgba(43,27,61,0.85)'; ctx.fillRect(0, 0, W, GY);
       ctx.fillStyle = COLORS.accent; ctx.font = `${Math.round((17 + pop * 4) * this.fs)}px ${HEAD}`; ctx.textAlign = 'center';
       ctx.fillText(text, W / 2, GY - 8, W - 12); ctx.restore();
-    } else if (this.state !== 'drawing' && !this.gameOver) {
-      ctx.fillStyle = 'rgba(255,246,236,0.7)'; ctx.font = this.f(12); ctx.textAlign = 'center';
-      ctx.fillText('たて・よこ・ななめに 5つ ならべたら かち', W / 2, 21, W - 12);
     }
+    // nothing happening: the band stays empty (the win rule is shown once by the start show, A6)
+  }
+
+  private introOn(now: number) { const t = now - this.introAt - INTRO_DELAY; return t >= -INTRO_DELAY && t <= INTRO_END; }
+  /** Start of each game: five gummies in a row + 「5つ ならべたら かち！」 in the middle of the jar, then gone (2026-12-23 A6) */
+  private drawIntro(now: number) {
+    const t = now - this.introAt - INTRO_DELAY; if (t < 0 || t > INTRO_END) return;
+    const ctx = this.ctx, BW = W, out = Math.min(1, Math.max(0, (t - 1600) / 300)), cl = (v: number) => Math.max(0, Math.min(1, v));
+    // whose colour: this screen's player online / vs CPU, the first thrower when passing one device around
+    const me: SPlayer = this.online ? this.online.me : this.cpu ? 'p1' : this.current;
+    ctx.save(); ctx.globalAlpha = (RM ? cl(t / 250) : 1) * (1 - out);
+    const cy = GY + BOARD_H * 0.30;
+    const gs = Math.round(CELL * 1.25), gap = Math.round(gs * 0.12), rowW = gs * 5 + gap * 4, rx = (BW - rowW) / 2, ry = cy - gs * 1.4;
+    for (let i = 0; i < 5; i++) {
+      const td = RM ? 1 : cl((t - i * 45) / 220); if (td <= 0) continue;
+      const e = easeOutBack(td), y = ry - (1 - e) * BOARD_H * 0.35;
+      const pt = (t - 320 - i * 60) / 120, puff = RM ? 1 : pt > 0 && pt < 1 ? 1 + 0.25 * Math.sin(pt * Math.PI) : 1;
+      const sz = gs * puff * (RM ? 1 : 1 - out);
+      gummy(ctx, rx + i * (gs + gap) + (gs - sz) / 2, y + (gs - sz) / 2, sz, me);
+    }
+    const big = Math.round(BW * 0.19), tsu = Math.round(big * 0.66), word = Math.round(BW * 0.085);
+    ctx.font = `${big}px ${LOGO}`; const fiveW = ctx.measureText('5').width;
+    ctx.font = `${tsu}px ${HEAD}`; const tsuW = ctx.measureText('つ').width;
+    const lx = BW / 2 - (fiveW + tsuW + 4) / 2, ly = cy + big * 0.62;
+    const tf = RM ? 1 : cl((t - 220) / 240);
+    if (tf > 0) { const e = easeOutBack(tf); ctx.save(); ctx.translate(lx + fiveW / 2, ly - big * 0.35); ctx.rotate(-0.08); ctx.scale(e, e); glossyText(ctx, '5', -fiveW / 2, big * 0.35, big, LOGO); ctx.restore(); }
+    hopLine(ctx, 'つ', lx + fiveW + 4 + tsuW / 2, ly, tsu, HEAD, t - 340);
+    hopLine(ctx, 'ならべたら かち！', BW / 2, ly + word * 1.5, word, HEAD, t - 400, 30, 200);
+    const tl = RM ? 1 : cl((t - 750) / 220);
+    if (tl > 0) {
+      const sm = Math.max(12, Math.round(word * 0.52)), yy = ly + word * 1.5 + sm * 1.9 + (1 - tl) * 6;
+      ctx.save(); ctx.globalAlpha *= tl; ctx.font = `800 ${sm}px ${BODY}`; ctx.textAlign = 'center'; ctx.lineJoin = 'round';
+      ctx.strokeStyle = '#2B1B3D'; ctx.lineWidth = 4; ctx.strokeText('たて・よこ・ななめ', BW / 2, yy);
+      ctx.fillStyle = '#EAD9FF'; ctx.fillText('たて・よこ・ななめ', BW / 2, yy); ctx.restore();
+    }
+    ctx.restore();
   }
 
   private drawShards(now: number) {
@@ -1102,7 +1158,7 @@ export class SlingEngine {
       if (t > d.life) { this.shards.splice(i, 1); continue; }
       const f = t / 16.67, x = d.x + d.vx * f, y = d.y + d.vy * f + 0.09 * f * f;
       ctx.save(); ctx.globalAlpha = 1 - Math.max(0, t / d.life - 0.6) / 0.4; ctx.translate(x, y); ctx.rotate(d.rot + d.vr * f);
-      ctx.fillStyle = TONE[d.p].base; rr(ctx, -d.s / 2, -d.s / 2, d.s, d.s, d.s * 0.3); ctx.fill();
+      ctx.fillStyle = toneOf(d.p).base; rr(ctx, -d.s / 2, -d.s / 2, d.s, d.s, d.s * 0.3); ctx.fill();
       ctx.fillStyle = 'rgba(255,255,255,0.55)'; rr(ctx, -d.s / 2 + 1, -d.s / 2 + 1, d.s * 0.45, d.s * 0.25, 1); ctx.fill();
       ctx.restore();
     }
@@ -1122,7 +1178,8 @@ export class SlingEngine {
     try {
       const ctx = fxCtx, bomb = this.holding === 'bomb';
       const nearSize = bomb ? BOMB_R_NEAR : CELL * 1.35;
-      const drawHeld = (x: number, y: number, a = 1) => (bomb ? bombShape(ctx, x, y, BOMB_R_NEAR) : gummy(ctx, x - nearSize / 2, y - nearSize / 2, nearSize, this.current, a));
+      // a held bomb's fuse fizzes (2026-12-23 requirement A3; a still picture with reduced motion)
+      const drawHeld = (x: number, y: number, a = 1) => (bomb ? bombShape(ctx, x, y, BOMB_R_NEAR, a === 1 ? { now, still: RM } : undefined) : gummy(ctx, x - nearSize / 2, y - nearSize / 2, nearSize, this.current, a));
       ctx.strokeStyle = bomb ? 'rgba(255,59,92,0.85)' : TONE[this.current].light; ctx.lineCap = 'round';
       const pulled = (bx: number, by: number, len: number) => {
         ctx.lineWidth = 3 - Math.min(1, len / MAX_PULL);
@@ -1130,10 +1187,19 @@ export class SlingEngine {
         drawHeld(bx, by);
       };
       if (this.state === 'drawing') {
-        const { dx, dy, len } = this.pullVec();
-        pulled(HOME.x + dx * 0.55, HOME.y + dy * 0.55, len);
+        const { dx, dy, len } = this.pullVec(), hx = HOME.x + dx * 0.55, hy = HOME.y + dy * 0.55;
+        if (bomb && this.isArmed()) {   // a dotted arc from the held bomb up and over to where it lands (the dots drift toward it)
+          const a = this.aimPoint(now), top = Math.min(hy, a.y) - 40, mx = (hx + a.x) / 2, off = RM ? 0 : ((now / 600) % 1) * 0.04;
+          ctx.fillStyle = 'rgba(255,225,77,0.6)';
+          for (let i = off; i <= 0.97; i += 0.04) {
+            const px = (1 - i) * (1 - i) * hx + 2 * (1 - i) * i * mx + i * i * a.x, py = (1 - i) * (1 - i) * hy + 2 * (1 - i) * i * top + i * i * a.y;
+            ctx.beginPath(); ctx.arc(px, py, 2, 0, 7); ctx.fill();
+          }
+        }
+        pulled(hx, hy, len);
       } else {
-        const demo = this.seen[this.holding] || this.isOtherTurn() ? null : this.demoPose(now);
+        // the ghost finger only for the gummy: with a bomb the pull is already known, and the power bar's own demo shows the new part (2026-12-23 たくやさん)
+        const demo = bomb || this.seen[this.holding] || this.isOtherTurn() || this.introOn(now) ? null : this.demoPose(now);
         if (demo && demo.press) {   // the ghost finger drags the gummy/bomb so the motion reads as "pull"
           pulled(HOME.x + (demo.x - HOME.x) * 0.55, HOME.y + (demo.y - HOME.y) * 0.55, 0);
         } else {
@@ -1177,3 +1243,25 @@ export class SlingEngine {
 }
 
 const HEAD = '"Mochiy Pop One", sans-serif';
+const LOGO = '"Bagel Fat One", "Mochiy Pop One", sans-serif', BODY = '"M PLUS Rounded 1c", sans-serif';
+const INTRO_DELAY = 150, INTRO_END = 1900;   // about 2 s in all (2026-12-23 たくやさん: 3.4 s was long)
+const easeOutBack = (t: number) => { const c = 1.7; return 1 + (c + 1) * Math.pow(t - 1, 3) + c * Math.pow(t - 1, 2); };
+/** lemon letters with a dark edge and a darker drop (the start show) */
+function glossyText(ctx: CanvasRenderingContext2D, text: string, x: number, y: number, size: number, font: string) {
+  ctx.font = `${size}px ${font}`; ctx.textAlign = 'left'; ctx.textBaseline = 'alphabetic'; ctx.lineJoin = 'round';
+  const lw = Math.min(8, size * 0.16), d = Math.min(5, size * 0.06);
+  ctx.strokeStyle = '#2B1B3D'; ctx.lineWidth = lw; ctx.strokeText(text, x, y + d);
+  ctx.fillStyle = '#B8960F'; ctx.fillText(text, x, y + d);
+  ctx.strokeText(text, x, y); ctx.fillStyle = '#FFE14D'; ctx.fillText(text, x, y);
+}
+/** one letter at a time pops up (t = ms since this line started) */
+function hopLine(ctx: CanvasRenderingContext2D, text: string, cx: number, by: number, size: number, font: string, t: number, step = 45, dur = 260) {
+  ctx.font = `${size}px ${font}`;
+  const chars = [...text], ws = chars.map(c => ctx.measureText(c).width), total = ws.reduce((a, b) => a + b, 0);
+  let px = cx - total / 2;
+  chars.forEach((c, i) => {
+    const k = RM ? 1 : Math.max(0, Math.min(1, (t - i * step) / dur));
+    if (k > 0) { const e = easeOutBack(k); ctx.save(); ctx.globalAlpha *= Math.min(1, k * 3); ctx.translate(px + ws[i] / 2, by); ctx.scale(e, e); ctx.translate(0, (1 - e) * -size * 0.3); glossyText(ctx, c, -ws[i] / 2, 0, size, font); ctx.restore(); }
+    px += ws[i];
+  });
+}
